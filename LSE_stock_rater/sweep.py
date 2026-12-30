@@ -377,6 +377,7 @@ def records_from(fetched, job):
                 'url': url,
                 'date': '',
                 'text': json_text(data) or text[:1500],
+                'data': data if len(text) <= 65536 else None,
                 'summary': '',
                 'kind': 'page',
                 'hop': hop
@@ -443,6 +444,7 @@ def crawl(payload):
                 emit({
                     'type': 'page',
                     'toolId': job['toolId'],
+                    'origin': job['origin'],
                     'seconds': elapsed if index == 0 else 0,
                     **page
                 })

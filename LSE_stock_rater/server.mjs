@@ -11,7 +11,7 @@ const assets = new Map([
   ['/style.css', ['style.css', 'text/css']],
   ['/app.js', ['app.js', 'text/javascript']]
 ]);
-const port = Number(process.env.PORT ?? process.env.STOCK_RATER_PORT ?? 4173);
+const port = Number(process.env.STOCK_RATER_PORT ?? 4173);
 
 function readBody(request, limit) {
   return new Promise((resolve, reject) => {
@@ -50,7 +50,7 @@ function crawlPages(request, response) {
       response.writeHead(400).end(seeds ? 'Too many links in one sweep' : 'Add a link first');
       return;
     }
-    const child = spawn('python3', ['-u', sweepScript], {
+    const child = spawn('python', ['-u', sweepScript], {
       windowsHide: true,
       env: { ...process.env, PYTHONIOENCODING: 'utf-8' }
     });
@@ -84,6 +84,18 @@ function crawlPages(request, response) {
 
 createServer(async (request, response) => {
   const url = new URL(request.url, 'http://localhost');
+  if (url.pathname === '/ticker') {
+    const normalize = s => s.toLowerCase().replace(/[.,]/g,'').replace(/\s+(incorporated|inc|corp|corporation|ltd|plc|nv|co|limited)$/,'').trim();
+    const name = normalize(url.searchParams.get('name') || '');
+    try {
+      const feed = await fetch('https://www.sec.gov/files/company_tickers.json', {
+        headers:{'User-Agent':'StockRater/1.0 local research viewer'},signal:AbortSignal.timeout(6000)
+      });
+      const matches = Object.values(await feed.json()).filter(c => normalize(c.title) === name || c.ticker.toLowerCase() === name);
+      response.writeHead(200,{'Content-Type':'application/json'}).end(JSON.stringify({ticker:matches.length===1 ? matches[0].ticker : ''}));
+    } catch { response.writeHead(503).end(); }
+    return;
+  }
   if (url.pathname === '/feeds/sec' || url.pathname === '/feeds/news') return liveFeed(url, response);
   if (url.pathname === '/crawl') return crawlPages(request, response);
   if (url.pathname === '/quote') {
@@ -121,6 +133,6 @@ createServer(async (request, response) => {
   } catch {
     response.writeHead(500).end('Could not read application asset.');
   }
-}).listen(port, '0.0.0.0', () => {
-  console.log('Stock rater running at http://0.0.0.0:' + port);
+}).listen(port, '127.0.0.1', () => {
+  console.log('Stock rater running at http://127.0.0.1:' + port);
 });

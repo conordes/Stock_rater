@@ -12,10 +12,11 @@
 <header class="top"><div class="top-inner"><div class="brand"><span class="mark" aria-hidden="true">▂▅▇</span><h1>Stock rater</h1></div><span class="local"><i></i> Local workspace</span></div></header>
 <main>
   <nav aria-label="Workspace">
-    <a href="#maker">Company Maker</a><a href="#table">Companies Table</a>
-  <a href="#builder">Sweeper Builder</a>
+    <a href="#table"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M10 10v10M3 15h18"/></svg>Companies Table</a>
+    <a href="#maker"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 21h18M5 21V4h10v17M15 10h5v11M9 8h2M9 12h2M9 16h2"/></svg>Company Maker</a>
+    <a href="#builder"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h6m4 0h6M4 12h10m4 0h2M4 18h2m4 0h10"/><circle cx="12" cy="6" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="8" cy="18" r="2"/></svg>Sweeper Maker</a>
   </nav>
-  <section id="maker">
+  <section id="maker" hidden>
   <div class="intro"><h2>Company Maker</h2></div>
   <div class="layout">
     <section class="panel editor" aria-labelledby="editor-title">
@@ -23,25 +24,9 @@
       <form id="company">
         <div class="fields">
           <div><label for="name">Company name</label><input id="name" required placeholder="e.g. ASML" autocomplete="off"></div>
-          <div><label for="ticker">Ticker initials</label><input id="ticker" maxlength="8" placeholder="ASML"></div>
           <div><label for="url">Custom links</label><div class="entry"><input id="url" inputmode="url" placeholder="https://example.com" autocomplete="off"><button type="button" id="add-url">＋ Add link</button></div><ul id="links" class="links" aria-label="Source links"></ul></div>
           <div><label for="notes">Research notes</label><textarea id="notes" placeholder="Paste raw company data or write your research notes here…"></textarea></div>
           <div><label for="tag">Custom tags</label><div class="entry"><input id="tag" placeholder="e.g. Semiconductors" autocomplete="off"><button type="button" id="add-tag">＋ Add tag</button></div><ul id="tags" class="tags" aria-label="Company tags"></ul></div>
-          <fieldset>
-            <legend>Built-in Base Sources</legend>
-            <label class="source"><input type="checkbox" id="government" checked><span>Country &amp; Geopolitical Intelligence
-              <small>Real-Time Events · ACLED, GDELT Project, ReliefWeb (UN OCHA)</small>
-              <small>Government Advisories · UK FCDO, U.S. Department of State</small>
-              <small>Macro &amp; Trade Data · IMF PortWatch, World Bank Open Data (Data360), UNCTAD Data Hub, IMF Data Portal, OECD Data, Our World in Data</small></span></label>
-            <label class="source"><input type="checkbox" id="market" checked><span>Company, Filings &amp; Financial Sources<small>SEC EDGAR (US filings), UK Companies House / RNS, PR Newswire / GlobeNewswire, OpenCorporates, public market quote feeds</small></span></label>
-            <label class="source"><input type="checkbox" id="supplier" checked><span>Supplier &amp; Partner Tracking<small>Supply-chain disclosures, press releases, partner/customer mentions, trade/shipping links</small></span></label>
-          </fieldset>
-          <fieldset><legend>Equipped Sweepers</legend><div class="equipment" id="makerKit"></div><output class="estimate" id="makerTime"></output></fieldset>
-          <div>
-            <label for="depth">Crawl Depth (1–100)</label>
-            <input id="depth" type="number" min="1" max="100" value="2" aria-describedby="warning">
-            <p id="warning" role="alert" hidden>Depth follows links on the same site as each sweeper URL and reads at most 16 pages. Higher depth takes longer.</p>
-          </div>
         </div>
         <div class="actions"><button class="primary" type="submit">Save company</button><button type="button" id="load" disabled>Load selected</button><span role="status" id="status"></span></div>
       </form>
@@ -52,7 +37,7 @@
     </aside>
   </div>
   </section>
-  <section id="table" hidden>
+  <section id="table">
     <div class="intro"><h2>Companies Table</h2><p>USD prices · Weighted scores after sweeping · Scores from matched sources</p></div>
     <div class="board">
       <section class="panel">
@@ -107,7 +92,7 @@
     </div>
   </section>
   <section id="builder" hidden>
-    <div class="intro"><h2>Sweeper Builder</h2></div>
+    <div class="intro"><h2>Sweeper Maker</h2></div>
     <div class="layout">
       <form class="panel" id="toolForm">
         <div class="panel-heading"><h3 id="toolTitle">Sweeper</h3><button class="quiet" type="reset">New sweeper</button></div>
@@ -124,7 +109,7 @@
     </div>
   </section>
   <section id="workshop" hidden>
-    <a class="back" href="#builder">← Back to Sweeper Builder</a>
+    <a class="back" href="#builder">← Back to Sweeper Maker</a>
     <div class="headline"><h2 id="workTitle"></h2></div>
     <div id="bio" class="panel fields"></div>
     <div id="words" class="panel" hidden>
@@ -134,6 +119,12 @@
         <input id="weight" type="number" aria-label="Weight (-1 to +1)" placeholder="Weight (-1 to +1)" min="-1" max="1" step="any" required>
         <button class="primary">+ Add</button>
       </form>
+      <details id="bulk" style="padding:0 16px 14px"><summary>Paste words & weights</summary>
+        <p>One per line. Matching entries will be updated.</p>
+        <textarea id="pasteWeights" aria-label="Paste weights" placeholder="trade deal +0.75&#10;shortage -0.60"></textarea>
+        <button id="applyPaste" class="primary">Import weights</button>
+      </details>
+      <p id="metricHint" style="padding:0 16px">Uses numeric change versus a prior value or forecast. A standalone percentage uses its signed value. A 10% change applies the full weight.</p>
       <p id="wordStatus" role="status"></p>
       <table><thead><tr><th id="termColumn">Word / Signal</th><th>Weight (−1 to +1)</th><th>Toggle / Remove</th></tr></thead><tbody id="wordRows"></tbody></table>
     </div>
@@ -149,7 +140,7 @@
         <button class="primary" id="run">Sweep</button>
       </div>
     </div>
-    <p id="depthWarning" role="alert" hidden></p>
+    <p id="depthWarning" role="alert" hidden>Depth follows links on the same site and reads at most 16 pages per batch. Higher depth takes longer.</p>
     <section class="panel financials" id="financials" hidden></section>
     <div id="progress" hidden><progress max="100" value="0"></progress><p role="status" id="stage"></p></div>
     <section class="panel tree-panel">

@@ -68,7 +68,9 @@ export async function liveFeed(url, response) {
     }
     const rss = new URL('https://news.google.com/rss/search');
     const search = names[ticker] ?? '"' + ticker + '" stock';
-    rss.search = new URLSearchParams({q: search + ' when:60d', hl:'en-US', gl:'US', ceid:'US:en'});
+    const term = url.searchParams.get('term') || '';
+    if (term && !/^[\p{L}\p{N} -]{2,55}$/u.test(term)) return response.writeHead(400).end();
+    rss.search = new URLSearchParams({q: search + (term ? ' "' + term + '"' : '') + ' when:60d', hl:'en-US', gl:'US', ceid:'US:en'});
     const xml = await (await download(rss)).text();
     if (!xml.includes('<item>')) throw new Error('No headlines');
     return response.writeHead(200, { 'Content-Type':'application/xml', 'Cache-Control':'no-store' }).end(xml);

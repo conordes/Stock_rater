@@ -24,23 +24,6 @@ let selectedId = null;
 let editingId = null;
 let links = [];
 let tags = [];
-const depth = byId('depth');
-const market = byId('market');
-const government = byId('government');
-
-function normalizeDepth() {
-  const value = Math.max(1, Math.min(100, Math.trunc(Number(depth.value || 2))));
-  if (depth.value !== String(value)) depth.value = value;
-  byId('warning').hidden = value <= 10;
-  return value;
-}
-
-depth.addEventListener('input', () => {
-  if (depth.value) normalizeDepth();
-  else byId('warning').hidden = true;
-});
-depth.addEventListener('blur', normalizeDepth);
-
 try {
   const marker = key + '.samples-v2';
   const stored = localStorage.getItem(key);
@@ -80,7 +63,6 @@ function persist(next) {
 
 function renderFieldList(id, values, isLink) {
 
-  if (isLink) updateMakerTime();
   const list = byId(id);
   list.replaceChildren();
   values.forEach((value, index) => {
@@ -203,21 +185,13 @@ function renderSaved() {
 
 function openCompany(company) {
   nameField.setCustomValidity('');
-  market.checked = company?.market ?? true;
-  government.checked = company?.government ?? true;
-  depth.value = company?.depth ?? 2;
-  normalizeDepth();
   editingId = company?.id ?? null;
   selectedId = editingId;
   nameField.value = company?.name ?? '';
-  byId('ticker').value = company?.ticker ?? '';
-  supplier.checked = company?.supplier ?? true;
   notes.value = company?.notes ?? '';
   byId('url').value = '';
   byId('tag').value = '';
-  draftKit = company ? equipped(company) : defaultFeeds();
   links = [...(company?.links ?? [])];
-  renderMakerKit();
   tags = [...(company?.tags ?? [])];
   renderFieldList('links', links, true);
   renderFieldList('tags', tags, false);
@@ -243,12 +217,13 @@ form.addEventListener('submit', event => {
   }
   if (!addLink() || !addTag()) return;
   const id = editingId ?? crypto.randomUUID();
+  const saved = companies.find(item=>item.id===id);
   const company = {
-    ...companies.find(item => item.id === id),
-    ticker: byId('ticker').value.trim().toUpperCase(),
-    supplier: supplier.checked, equipped: [...draftKit],
+    ...saved,
+    ticker: saved?.ticker || samples.find(c=>c.name.toLowerCase()===name.toLowerCase())?.ticker || '',
+    equipped: saved?.equipped ?? defaultFeeds(),
     id, name, notes: notes.value, links: [...links], tags: [...tags],
-    market: market.checked, government: government.checked, depth: normalizeDepth()
+    depth: saved?.depth ?? 2
   };
   const next = editingId
     ? companies.map(item => item.id === id ? company : item)
@@ -296,7 +271,6 @@ const query = byId('query');
 const tagFilter = byId('tagFilter');
 const direction = byId('direction');
 const country = byId('country');
-const supplier = byId('supplier');
 const money = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
 
 function setOptions(select, label, values) {
@@ -310,7 +284,7 @@ function showPage() {
   const workshop = showWorkshop();
   const builderOpen = location.hash === '#builder';
   byId('builder').hidden = !builderOpen;
-  const tableOpen = location.hash === '#table';
+  const tableOpen = !location.hash || location.hash === '#table';
   const current = companies.find(item => location.hash === '#company/' + encodeURIComponent(item.id));
   byId('detail').hidden = !current;
   if (current) renderDetail(current);
@@ -453,7 +427,7 @@ const inspector = byId('inspector');
 let activeSweep = null;
 
 function sourceCount(item) {
-  return tools.filter(tool => equipped(item).includes(tool.id)).reduce((n, tool) => n + tool.urls.length, 0);
+  return item.links.length + tools.filter(tool => equipped(item).includes(tool.id)).reduce((n, tool) => n + tool.urls.length, 0);
 }
 
 function quoteLabel(item) {
@@ -461,7 +435,136 @@ function quoteLabel(item) {
   return money.format(item.price) + (item.quoted ? ' · Market' : ' · Mock');
 }
 
-function buildTree(item) {
+// Keep a bounded, company-specific index. Only public news terms go to search.
+const fillerTerms = new Set(('now than then that these those their there some when where who which whose whom why how what just way ways still only even really very too much many most best better biggest worst top long every all any few big good bad great next last another other final full high low old ever never again for and off out over into under about after before but had have has been being was were does did do will would should can could might must may you your his her our they them its itself are here this with without while since until back near across between during against through despite amid ahead makes make made making getting get gets got take takes need needs want wants see sees shows show know worth find coming comes come gives give buy sell hold keep date time watch look looks like reports report reveals says said according plans set ready expected expectations starts latest month day days week year years today tomorrow yesterday going money million billion trillion stock stocks share shares price market markets company new news investor investors analyst analysts business wall street finance update live review fine record filing press release support skip main content footer site map contact store home faq terms privacy learn more read linked exit data page access view').split(' '));
+function usableTerm(term) {
+  return !fillerTerms.has(term.toLowerCase()) && !/^\d+$/.test(term);
+}
+function discoverTerms(item, text) {
+  const ignored = new Set(('the and what why with this that into for from says first more after before over about their new has its shares stock stocks news market markets company investor investors relations reports financial results quarter earnings annual year fiscal billion million today latest update global business search home contact press release price announces will could should how can here are may june july march april august september october november december january february monday tuesday wednesday thursday friday inc ltd corp plc ceo cfo '+item.name+' '+(item.ticker||'')).toLowerCase().split(/\s+/));
+  const found = new Map();
+  for (const term of text.match(/\b(?:[A-Z][a-zA-Z0-9-]{2,}|[A-Z]{2}|i[A-Z]\w+)\b/g) || []) {
+    if (usableTerm(term) && !ignored.has(term.toLowerCase()) && term.length<=32) found.set(term.toLowerCase(),term);
+  }
+  for (const phrase of ['export controls','supply chain','trade deal','artificial intelligence','data center','operating margin','free cash flow','revenue','tariffs','sanctions','semiconductors','chips','smartphones','inflation','litigation','antitrust','partnership']) {
+    if (normalizeText(text).includes(normalizeText(phrase))) found.set(phrase,phrase);
+  }
+  return [...found.values()].slice(0,16);
+}
+
+function discoveryIndex(item, events, headlines, selected) {
+  const active = new Set(selected.map(t=>t.id));
+  const records = new Map();
+  const bodies = new Map();
+  for (const e of [...events,...headlines.slice(0,70),...(item.discovery?.records ?? [])]) {
+    if (!active.has(e.toolId) || !e.link || !e.title || records.has(e.link)) continue;
+    const seed = e.seed || e.branch?.[0]?.url;
+    if (e.toolId==='company-links' && !item.links.includes(seed)) continue;
+    const publisher = e.publisher || (e.branch?.[1]?.type==='Publisher' ? e.branch[1].name : '');
+    const site = publisher || new URL(e.link).hostname.replace(/^www\./,'');
+    const text = e.title+' '+(e.text||'').slice(0,5000);
+    const terms = [...(e.terms || discoverTerms(item,text))];
+    const body = normalizeText(text);
+    for (const t of selected) {
+      for (const w of t.words || []) {
+        if (terms.length>=24) break;
+        if (w.enabled && w.term.length>=5 && body.includes(normalizeText(w.term)) &&
+          !terms.some(v=>v.toLowerCase()===w.term.toLowerCase())) terms.push(w.term);
+      }
+    }
+    bodies.set(e.link,body);
+    records.set(e.link,{title:e.title,link:e.link,site:e.site||site,terms,date:e.date,toolId:e.toolId,
+      seed,publicNews:Boolean(e.publicNews || e.branch?.[1]?.type==='Publisher')});
+    if (records.size>=140) break;
+  }
+  // Recheck other sites with the new vocabulary, including lower-case mentions.
+  const vocabulary = new Map();
+  for (const r of records.values()) for (const term of r.terms) {
+    if (usableTerm(term)) vocabulary.set(normalizeText(term),term);
+  }
+  for (const r of records.values()) {
+    const known = new Set(r.terms.map(normalizeText));
+    for (const [token,term] of vocabulary) {
+      if (r.terms.length>=32) break;
+      if (!known.has(token) && bodies.get(r.link).includes(token)) r.terms.push(term);
+    }
+  }
+  return [...records.values()].filter(r=>r.terms.length);
+}
+
+function relationTree(item, nodes, events) {
+  const records = item.discovery?.records;
+  const limit = item.depth ?? 2;
+  if (!records?.length || limit<2) return;
+  const current = new Map(events.map(e=>[e.link,e]));
+  const index = new Map();
+  for (const r of records) {
+    if (r.toolId==='company-links' && !item.links.includes(r.seed)) continue;
+    for (const term of r.terms.filter(usableTerm)) {
+      const key = term.toLowerCase();
+      if (!index.has(key)) index.set(key,{term,docs:[]});
+      index.get(key).docs.push(r);
+    }
+  }
+  const shared = [...index.values()].filter(t=>new Set(t.docs.map(d=>d.site.toLowerCase())).size>1)
+    .sort((a,b)=>b.docs.length-a.docs.length);
+  if (!shared.length) return;
+  // Start at a topic with a single bridge so a chain isn't split in the middle.
+  const sharedKeys = new Set(shared.map(t=>t.term.toLowerCase()));
+  for (const topic of shared) {
+    topic.bridges = topic.docs.filter(d=>d.terms.some(term=>
+      term.toLowerCase()!==topic.term.toLowerCase() && sharedKeys.has(term.toLowerCase()))).length;
+  }
+  shared.sort((a,b)=>(a.bridges||Infinity)-(b.bridges||Infinity));
+  const make = (name,type,level)=>({name,type,level,children:[]});
+  const group = make('Shared terms','Cross-source matches',1);
+  const used = new Set();
+  const linked = [];
+  function expand(topic,parent,via) {
+    if (used.has(topic) || parent.level>=limit) return;
+    used.add(topic);
+    const node = make(topic.term,'Shared term',parent.level+1);
+    parent.children.push(node);
+    linked.push(node);
+    const docs = via ? [via,...topic.docs.filter(d=>d!==via && d.site!==via.site && !ancestors.has(d.link))] : topic.docs;
+    node.refs = docs;
+    if (node.level>=limit) return;
+    for (const doc of docs) {
+      if (doc===via) continue;
+      const source = make(doc.site,'Matching source',node.level+1);
+      source.refs=[doc];
+      source.context=topic.term+' · '+doc.title;
+      node.children.push(source);
+      linked.push(source);
+      if (source.level>=limit) continue;
+      const next = doc.terms.map(t=>index.get(t.toLowerCase())).filter(t=>t && !used.has(t) &&
+        t.docs.some(d=>d.site!==doc.site && !ancestors.has(d.link)));
+      ancestors.add(doc.link);
+      for (const t of next.slice(0,2)) expand(t,source,doc);
+      ancestors.delete(doc.link);
+    }
+  }
+  const ancestors = new Set();
+  for (const topic of shared) expand(topic,group);
+  // These nodes reference original observations. Never feed copies into the company total.
+  function rollup(node) {
+    const refs = new Set(node.refs);
+    node.size=1;
+    for (const child of node.children) {
+      for (const d of rollup(child)) refs.add(d);
+      node.size+=child.size;
+    }
+    const signals = [...refs].map(d=>current.get(d.link) || {...d,info:true});
+    const summary = scoreTree({children:[]},signals.map(e=>({...e,path:'root'})),scoreIndex());
+    Object.assign(node,{signals,score:summary.score,rating:summary.rating,qualitative:summary.qualitative,quantitative:summary.quantitative});
+    return refs;
+  }
+  rollup(group);
+  nodes[0].children.unshift(group);
+  nodes.push(group,...linked);
+}
+
+function buildTree(item, includeRelations=true) {
   const root = { name: item.name, type: 'Company', level: 0, children: [] };
   const nodes = [root];
   function child(parent, name, type, url) {
@@ -486,6 +589,7 @@ function buildTree(item) {
     events.push({ ...signal, path, depth: parent.level });
   }
   scoreTree(root, events, scoreIndex());
+  if (includeRelations) relationTree(item,nodes,events);
   return nodes;
 }
 
@@ -545,6 +649,8 @@ function inspectNode(node, button, item) {
     link.rel = 'noopener noreferrer';
     info.append(link);
   }
+  if (node.context) info.append(element('p',node.context));
+  if (node.refs || node.type==='Cross-source matches') info.append(element('p','Shared mentions show where sources overlap. Only current scored evidence affects the company rating.'));
   if (node.type === 'Custom Link') inspectLink(node, item);
   showBreakdown(node);
   inspector.hidden = false;
@@ -558,8 +664,14 @@ function renderDetail(item) {
   const nodes = buildTree(item);
   const depthValue = item.depth ?? 2;
   byId('scoreMode').textContent = item.liveResults?.length ?
-    (item.cached ? 'Cached evidence · ' : 'Last sweep · ') + item.liveResults.length + ' source-backed signals' :
+    (item.cached ? 'Cached evidence · ' : 'Last sweep · ') + item.liveResults.filter(s=>!s.info).length + ' scored signals · ' + item.liveResults.length + ' readings' :
     'Run Sweep to find matching evidence';
+  const shared = nodes.filter(n=>n.type==='Shared term');
+  const deepest = nodes.reduce((m,n)=>Math.max(m,n.level),0);
+  const searched = item.discovery?.latest ?? [];
+  byId('scoreMode').textContent += ' · '+shared.length+' shared terms · '+deepest+' levels';
+  if (searched.length) byId('scoreMode').textContent += ' · Searched '+searched.join(', ');
+  if (depthValue<4) byId('scoreMode').textContent += ' · Set depth to 4+ to trace terms across sites';
   renderEvidence(item);
   const change = currentChange(item);
   const direction = change > 0 ? 'Up' : change < 0 ? 'Down' : 'Flat';
@@ -597,7 +709,7 @@ function renderDetail(item) {
 }
 
 async function fetchQuote(item) {
-  if (item.market !== false && item.ticker) {
+  if (item.ticker) {
     try {
       const response = await fetch('/quote?ticker=' + encodeURIComponent(item.ticker), {
         signal: AbortSignal.timeout(4000), cache: 'no-store'
@@ -621,8 +733,15 @@ async function sweep(item) {
   run.disabled = true;
   inspector.hidden = true;
   byId('progress').hidden = false;
-  const quote = fetchQuote(item);
-  const checks = checkSources(item);
+  let ticker = item.ticker;
+  if (!ticker && equipped(item).some(id=>['sec-live','news-live'].includes(id))) {
+    stage.textContent='Looking up the company…';
+    try { ticker=(await (await fetch('/ticker?name='+encodeURIComponent(item.name))).json()).ticker; } catch {}
+  }
+  const target = {...item,ticker};
+  const quote = fetchQuote(target);
+  let progressText = '';
+  const checks = checkSources(target, update => { progressText=update.stage; if(bar.value>=99) stage.textContent=progressText; });
   byId('detailKit').querySelectorAll('select, button').forEach(control => control.disabled = true);
   const steps = [
     'Fetching current stock price & market quote...',
@@ -639,33 +758,37 @@ async function sweep(item) {
       bar.value++;
     }
   }
+  if(progressText) stage.textContent=progressText;
   const [result, sourceChecks] = await Promise.all([quote, checks]);
+  const discovery = sourceChecks.discovery;
+  delete sourceChecks.discovery;
   const current = companies.find(entry => entry.id === item.id);
   let message = 'Company changed. Run the sweep again.';
   if (current === item) {
     const events = sourceChecks.results.flatMap(result => result.events);
     const failures = sourceChecks.results.reduce((sum, result) => sum + result.failures, 0);
+    const pagesFailed = sourceChecks.results.reduce((sum,r)=>sum+(r.pageFailures || 0),0);
     for (const result of sourceChecks.results) {
-      result.signalCount = result.events.length;
+      result.signalCount = result.events.filter(e=>!e.info).length;
       result.nodeCount = new Set(result.events.map(event => event.path)).size;
       delete result.events;
     }
     const offline = sourceChecks.results.length && sourceChecks.results.every(result => result.unavailable);
     const cached = Boolean(offline && item.liveResults?.length);
     const liveResults = cached ? item.liveResults : events;
-    const root = buildTree({ ...item, liveResults })[0];
+    const root = buildTree({ ...item, liveResults },false)[0];
     const signals = root.signals;
     const scores = lambdas.map((_, index) => scoreTree(root, signals, index).score);
-    const previous = item.liveResults?.length && liveResults.length ? item.scores : null;
+    const previous = item.scoreVersion===2 && item.liveResults?.some(e=>!e.info) && liveResults.some(e=>!e.info) ? item.scores : null;
     const updated = {
-      ...item, ...result, sourceChecks, demo: false, annual: false, liveResults, events: [],
+      ...item, ticker, scoreVersion:2, ...result, sourceChecks, discovery: cached ? item.discovery : discovery, demo: false, annual: false, liveResults, events: [],
       scores, score: scores[0], lastSweepAt: Date.now(), evidenceAt: cached ? item.evidenceAt : Date.now(),
       previousSweepAt: item.lastSweepAt ?? null, previousScores: previous ?? null, cached
     };
     message = persist(companies.map(entry => entry === item ? updated : entry))
       ? 'Complete · ' + (result.quoted ? 'Market quote' : 'Quote unavailable') +
-        (cached ? ' · Retained prior evidence' : ' · ' + events.length + ' matched signals') +
-        (failures ? ' · Unavailable feeds: ' + failures : '') + (!sourceChecks.results.length ? ' · No sweepers equipped' : '')
+        (cached ? ' · Retained prior evidence' : ' · ' + events.filter(e=>!e.info).length + ' scored signals · ' + events.filter(e=>e.info).length + ' unscored pages') +
+        (failures>pagesFailed ? ' · Unavailable feeds: ' + (failures-pagesFailed) : '') + (pagesFailed ? ' · Failed page requests: '+pagesFailed : '') + (!sourceChecks.results.length ? ' · No sweepers equipped' : '')
       : 'Could not save the sweep. Check browser storage.';
   }
   if (message.startsWith('Complete')) {
@@ -688,7 +811,6 @@ async function sweep(item) {
 const sweepDepth = byId('sweepDepth');
 const depthWarning = byId('depthWarning');
 function showDepthWarning() {
-  depthWarning.textContent = byId('warning').textContent;
   depthWarning.hidden = Number(sweepDepth.value) <= 10;
 }
 sweepDepth.onkeydown = event => {
@@ -708,10 +830,6 @@ function saveDepth(id) {
     depthWarning.hidden = false;
     return;
   }
-  if (editingId === id) {
-    depth.value = value;
-    normalizeDepth();
-  }
   renderDetail(updated);
   return updated;
 }
@@ -719,10 +837,9 @@ function saveDepth(id) {
 const canvas = document.querySelector('.canvas');
 const tree = byId('tree');
 
-// Zoom changes gaps between cards. Text and card dimensions stay in screen pixels.
-function spacingScale(value) {
-  return .86 + .14 * value;
-}
+// Keep labels at their native size near 100%. At wider extremes scale the canvas too.
+const cardScale = z => z < .85 ? z / .85 : z > 1.5 ? z / 1.5 : 1;
+const spacingScale = z => z / cardScale(z);
 const svgNS = 'http://www.w3.org/2000/svg';
 let scenes;
 let scene;
@@ -759,21 +876,6 @@ function layoutTree(root, grouped) {
     return box;
   }
   place(root, null);
-  // Open each branch gradually, keeping immediate children close to their parent.
-  if (!grouped) {
-    for (let level = 2; level < columns.length; level++) {
-      const column = columns[level];
-      for (let start = 0; start < column.length;) {
-        const branch = column[start].branch;
-        let end = start + 1;
-        while (end < column.length && column[end].branch === branch) end++;
-        for (let index = start; index < end; index++) {
-          column[index].y = branch.y + (index - (start + end - 1) / 2) * spacing;
-        }
-        start = end;
-      }
-    }
-  }
   return { grouped, columns, stride, width, height,
     totalWidth: (columns.length - 1) * stride + width,
     totalHeight: row * spacing - (grouped ? 22 : 12) };
@@ -816,11 +918,12 @@ function makeCard(box) {
 function renderViewport() {
   pendingFrame = 0;
   if (!scene || !canvas.clientWidth) return;
+  const size = cardScale(scale);
   const ratio = spacingScale(scale);
-  const left = -offsetX / ratio - 150;
-  const right = left + canvas.clientWidth / ratio + 300;
-  const top = -offsetY / ratio - 160;
-  const bottom = top + canvas.clientHeight / ratio + 320;
+  const left = -offsetX / scale - 300;
+  const right = left + canvas.clientWidth / scale + 600;
+  const top = -offsetY / scale - 160;
+  const bottom = top + canvas.clientHeight / scale + 320;
   const keep = new Set();
   const paths = [];
   const first = Math.max(0, Math.floor(left / scene.stride));
@@ -852,8 +955,8 @@ function renderViewport() {
   }
   if (!wires.firstChild) wires.append(document.createElementNS(svgNS, 'path'));
   wires.firstChild.setAttribute('d', paths.join(' '));
-  tree.style.transform = 'translate3d(' + offsetX + 'px,' + offsetY + 'px,0)';
-  byId('zoomValue').textContent = Math.round(scale * 100) + '%';
+  tree.style.transform = 'translate3d(' + offsetX + 'px,' + offsetY + 'px,0) scale(' + size + ')';
+  byId('zoomValue').textContent = Number((scale * 100).toFixed(scale < .1 ? 2 : 0)) + '%';
 }
 
 function paint(next = scene) {
@@ -866,21 +969,25 @@ function paint(next = scene) {
   if (!pendingFrame) pendingFrame = requestAnimationFrame(renderViewport);
 }
 
-function fitTree() {
-  if (!scenes || !canvas.clientWidth) return;
+function minimumZoom(layout) {
+  return Math.min(.01, (canvas.clientWidth-36)/layout.totalWidth, (canvas.clientHeight-100)/layout.totalHeight);
+}
+function fitTree(layout = scenes?.overview) {
+  if (!layout || !canvas.clientWidth) return;
   cancelAnimationFrame(animation);
-  const layout = scenes.overview;
-  scale = 1;
-  offsetX = (canvas.clientWidth - layout.totalWidth) / 2;
-  offsetY = Math.max(60, (canvas.clientHeight - layout.totalHeight + 44) / 2);
+  scale = Math.min(1, (canvas.clientWidth-44)/(layout.totalWidth+50),
+    (canvas.clientHeight-100)/(layout.totalHeight+30));
+  const layoutWidth = (layout.totalWidth-layout.width)*scale + layout.width*cardScale(scale);
+  offsetX = (canvas.clientWidth-layoutWidth)/2;
+  offsetY = 52 + (canvas.clientHeight-76-layout.totalHeight*scale)/2;
   paint(layout);
 }
 
 function zoom(factor, x = canvas.clientWidth / 2, y = canvas.clientHeight / 2) {
   if (!scene) return;
   cancelAnimationFrame(animation);
-  const next = Math.min(2.5, Math.max(.25, scale * factor));
-  const ratio = spacingScale(next) / spacingScale(scale);
+  const next = Math.min(10, Math.max(minimumZoom(scene), scale * factor));
+  const ratio = next / scale;
   offsetX = x - (x - offsetX) * ratio;
   offsetY = y - (y - offsetY) * ratio;
   scale = next;
@@ -890,24 +997,26 @@ function zoom(factor, x = canvas.clientWidth / 2, y = canvas.clientHeight / 2) {
 function expandCluster(box) {
   cancelAnimationFrame(animation);
   const target = scenes.detail.columns[1].find(entry => entry.node === box.node);
-  const startX = offsetX + box.x * spacingScale(scale) + scene.width / 2;
-  const startY = offsetY + box.y * spacingScale(scale);
+  const startX = offsetX + box.x * scale + scene.width * cardScale(scale) / 2;
+  const startY = offsetY + box.y * scale;
+  const startScale = scale;
   const start = performance.now();
   function frame(now) {
     const progress = Math.min(1, (now - start) / 360);
     const ease = 1 - (1 - progress) ** 3;
-    offsetX = startX + (canvas.clientWidth * .34 - startX) * ease - target.x * spacingScale(scale) - scenes.detail.width / 2;
-    offsetY = startY + (canvas.clientHeight / 2 - startY) * ease - target.y * spacingScale(scale);
+    scale = startScale + (1-startScale)*ease;
+    offsetX = startX + (canvas.clientWidth * .34 - startX) * ease - target.x * scale - scenes.detail.width * cardScale(scale) / 2;
+    offsetY = startY + (canvas.clientHeight / 2 - startY) * ease - target.y * scale;
     paint(scenes.detail);
     if (progress < 1) animation = requestAnimationFrame(frame);
   }
   animation = requestAnimationFrame(frame);
 }
 
-byId('fit').onclick = fitTree;
-byId('collapse').onclick = fitTree;
-byId('plus').onclick = () => zoom(1.2);
-byId('minus').onclick = () => zoom(1 / 1.2);
+byId('fit').onclick = () => fitTree(scene);
+byId('collapse').onclick = () => fitTree();
+byId('plus').onclick = () => zoom(1.5);
+byId('minus').onclick = () => zoom(1 / 1.5);
 new ResizeObserver(() => {
   if (!scene || !canvas.clientWidth) return;
   if (scene.grouped) fitTree();
@@ -948,7 +1057,6 @@ const toolKey = key + '.sweepers';
 const toolForm = byId('toolForm');
 const toolStatus = byId('toolStatus');
 let editingTool = null;
-let draftKit = [];
 let tools = [];
 try {
   const stored = localStorage.getItem(toolKey);
@@ -985,8 +1093,7 @@ try {
 } catch {
   toolStatus.textContent = 'Could not load saved sweepers.';
 }
-function defaultFeeds(company) {
-  if (company?.market === false) return [];
+function defaultFeeds() {
   return tools.filter(tool => ['sec-live','news-live'].includes(tool.id)).map(tool => tool.id);
 }
 function equipped(item) {
@@ -1008,11 +1115,6 @@ function estimate(ids, count, level) {
   return 'Est. ' + duration(time) + ' · ' + selected.length + ' sweeper' + (selected.length === 1 ? '' : 's') +
     ', ' + count + ' custom link' + (count === 1 ? '' : 's') + ', Depth ' + level;
 }
-function updateMakerTime() {
-  byId('makerTime').textContent = estimate(draftKit, links.length, Number(depth.value || 2));
-}
-depth.addEventListener('input', updateMakerTime);
-
 function renderKit(container, ids, change) {
   container.replaceChildren();
   const locked = container.id === 'detailKit' && Boolean(activeSweep);
@@ -1047,13 +1149,6 @@ function renderKit(container, ids, change) {
   }
 }
 
-function renderMakerKit() {
-  renderKit(byId('makerKit'), draftKit, next => {
-    draftKit = next;
-    updateMakerTime();
-  });
-  updateMakerTime();
-}
 function renderDetailKit(item) {
   const updateTime = () => {
     byId('detailTime').textContent = estimate(equipped(item), item.links.length, Number(sweepDepth.value || 2));
@@ -1068,10 +1163,6 @@ function renderDetailKit(item) {
     if (!persist(companies.map(entry => entry.id === item.id ? updated : entry))) {
       byId('detailTime').textContent = 'Could not save selection.';
       return false;
-    }
-    if (editingId === item.id) {
-      draftKit = next;
-      renderMakerKit();
     }
     item = updated;
     renderDetail(updated);
@@ -1089,15 +1180,13 @@ function storeTools(next) {
     return false;
   }
   tools = next;
-  draftKit = equipped({ equipped: draftKit });
-  renderMakerKit();
   renderTools();
   return true;
 }
 const secFeed = 'https://data.sec.gov/api/xbrl/companyfacts/';
 const newsFeed = 'https://news.google.com/rss/search';
 
-async function readCustomSites(item, tasks, onEvent) {
+async function readCustomSites(item, tasks, onEvent, selected) {
   const map = new Map();
   if (!tasks.length) return map;
 
@@ -1134,11 +1223,21 @@ async function readCustomSites(item, tasks, onEvent) {
         onEvent?.(msg);
 
         if (msg.type === 'page') {
+          if (!/^https?:\/\//i.test(msg.url)) continue;
           const entry = ensure(msg.toolId);
           entry.seconds += msg.seconds || 0;
           const host = new URL(msg.url).hostname.replace(/^www\./, '');
-          const custom = item.links.find(link => link === msg.url || msg.url.includes(new URL(link).hostname.replace(/^www\./, '')));
+          const tool = selected.find(t=>t.batchId===msg.toolId);
+          const custom = tool.custom ? tool.seedUrl : null;
           if (custom && !entry.matches.includes(custom)) entry.matches.push(custom);
+          const body = [msg.title,msg.text || msg.summary].filter(Boolean).join('. ');
+          const hits = headlineHits(body.replace(/\b(?:revenue|free cash flow|gdp) growth\b/gi,''),tool.words);
+          const records = msg.data ? feedRecords(JSON.stringify(msg.data)) : [{text:body}];
+          const metrics = records.flatMap(record=>matchMetrics(record,tool.metrics));
+          const qualitative = mean(hits.map(h=>h.weight));
+          const quantitative = mean(metrics.map(m=>m.value));
+          const direction = blend(qualitative,quantitative);
+          const term = [...new Set([...hits,...metrics].map(h=>h.term+' ('+(h.weight ?? h.value)+')'))].join(', ');
           entry.events.push({
             branch: [
               custom ? { name: new URL(custom).hostname, type: 'Custom Link', url: custom } : { name: host, type: 'Source', url: msg.url },
@@ -1149,14 +1248,10 @@ async function readCustomSites(item, tasks, onEvent) {
             link: msg.url,
             date: msg.date || '',
             text: msg.text || msg.summary || '',
-            tool: tools.find(t => t.id === msg.toolId)?.name || 'Custom site',
-            toolId: msg.toolId,
-            term: msg.kind === 'headline' ? 'Headline' : 'Page text',
-            direction: 0,
-            intensity: 0.5,
-            credibility: tools.find(t => t.id === msg.toolId)?.credibility ?? 1,
+            tool:tool.name,toolId:tool.id,term:term || 'No weighted matches',
+            direction,qualitative,quantitative,intensity:.5,credibility:tool.credibility,
             age: ageInDays({ date: msg.date }),
-            info: true
+            info: direction == null
           });
         } else if (msg.type === 'error' && msg.toolId) {
           const entry = ensure(msg.toolId);
@@ -1174,13 +1269,28 @@ async function readCustomSites(item, tasks, onEvent) {
 
 async function checkSources(item, onProgress) {
   const selected = tools.filter(tool => equipped(item).includes(tool.id));
+  if (item.links.length) {
+    const merge = (key,preferred) => {
+      const ordered = [...selected].sort((a,b)=>Number(b.id===preferred)-Number(a.id===preferred));
+      const rows = new Map();
+      for (const t of ordered) for (const row of t[key]) {
+        const name=row.term.toLowerCase();
+        if (!rows.has(name)) rows.set(name,row);
+      }
+      return [...rows.values()];
+    };
+    selected.unshift({id:'company-links',custom:true,name:'Custom links',urls:item.links,credibility:.6,
+      words:selected.length?merge('words','news-live'):headlineDefaults(presetWords()),
+      metrics:selected.length?merge('metrics','sec-live'):presetMetrics()});
+  }
   let specialDone = 0;
   let specialTotal = 0;
   const tasks = [];
   for (const tool of selected) {
     const urls = [];
     for (const url of tool.urls) {
-      if (url === secFeed || url === newsFeed) specialTotal++;
+      if (!tool.custom && (url === secFeed || url === newsFeed)) specialTotal++;
+      else if (!tool.custom && item.links.includes(url)) continue;
       else urls.push(url);
     }
     if (urls.length) tasks.push({ toolId: tool.id, urls });
@@ -1193,7 +1303,13 @@ async function checkSources(item, onProgress) {
     onProgress?.({ fraction: total ? Math.min(1, (specialDone + crawlDone) / total) : 1, stage });
   };
   report();
-  const crawl = readCustomSites(item, tasks, message => {
+  const crawl = (async () => {
+    const all = new Map();
+    const seeds = tasks.flatMap(t=>t.urls.map(url=>({toolId:t.toolId,urls:[url]})));
+    for (let i=0; i<seeds.length; i+=16) {
+      const batch = seeds.slice(i,i+16).map((t,j)=>({...t,toolId:String(j)}));
+      const owners = batch.map((t,j)=>({...selected.find(tool=>tool.id===seeds[i+j].toolId),seedUrl:t.urls[0],batchId:t.toolId}));
+      const part = await readCustomSites(item, batch, message => {
     if (message.type === 'progress') {
       crawlDone = message.done ?? crawlDone;
       crawlTotal = Math.max(message.total || 0, crawlTotal);
@@ -1203,15 +1319,28 @@ async function checkSources(item, onProgress) {
       stage = message.message;
       report();
     }
-  });
-  const results = await Promise.all(selected.map(tool => runTool(tool, item, update => {
-    if (update.state === 'start') stage = update.label;
-    if (update.state === 'done') {
-      specialDone++;
-      stage = update.label;
+      }, owners);
+      for (const [key,entry] of part) {
+        const id = owners[Number(key)].id;
+        if (!all.has(id)) all.set(id,entry);
+        else {
+          const combined=all.get(id);
+          combined.events.push(...entry.events);
+          combined.matches.push(...entry.matches);
+          combined.seconds+=entry.seconds;
+          combined.failures+=entry.failures;
+        }
+      }
     }
+    return all;
+  })();
+  const results = await Promise.all(selected.map(async tool => {
+    const urls=tool.custom ? [] : tool.urls.filter(url=>url===secFeed || url===newsFeed);
+    const result=await runTool({...tool,urls},item);
+    specialDone+=urls.length;
     report();
-  })));
+    return result;
+  }));
   const extras = await crawl;
   for (const result of results) {
     const tool = selected.find(entry => entry.id === result.id);
@@ -1219,6 +1348,7 @@ async function checkSources(item, onProgress) {
     if (extra) {
       result.events.push(...extra.events);
       for (const url of extra.matches) if (!result.matches.includes(url)) result.matches.push(url);
+      result.pageFailures = extra.failures;
       result.failures += extra.failures;
       result.seconds += extra.seconds;
     }
@@ -1228,7 +1358,60 @@ async function checkSources(item, onProgress) {
     crawlDone = crawlTotal;
     report();
   }
-  return { links: [...item.links], simulated: [], results };
+  const news = selected.find(t=>!t.custom && t.urls.includes(newsFeed));
+  const headlines = results.flatMap(r=>r.headlines || []);
+  const prior = item.discovery?.searched || [];
+  const initial = discoveryIndex(item,results.flatMap(r=>r.events),headlines,selected);
+  const counts = new Map();
+  for (const doc of initial.filter(d=>d.publicNews)) {
+    for (const term of doc.terms.filter(usableTerm)) {
+      const key = term.toLowerCase();
+      counts.set(key,(counts.get(key)||0)+1);
+    }
+  }
+  const searched = [];
+  if (news && item.ticker && (item.depth??2)>2) {
+    const candidates = [...counts.keys()].filter(t=>!prior.includes(t))
+      .sort((a,b)=>counts.get(b)-counts.get(a));
+    const target = results.find(r=>r.id===news.id);
+    const titles = new Set(target.events.map(e=>normalizeText(e.title)));
+    for (const term of candidates.slice(0,2)) {
+      onProgress?.({stage:'Checking other publishers for “'+term+'”…'});
+      const extra = await runTool({...news,urls:[newsFeed]},item,term);
+      target.seconds+=extra.seconds;
+      target.failures+=extra.failures;
+      if (extra.unavailable) continue;
+      searched.push(term);
+      headlines.unshift(...extra.headlines.slice(0,15));
+      for (const e of extra.events) {
+        const key = normalizeText(e.title);
+        if (titles.has(key)) continue;
+        titles.add(key);
+        target.events.push({...e,followup:term});
+      }
+    }
+  }
+  if (news && item.depth>2) {
+    const target=results.find(r=>r.id===news.id);
+    const titles=new Set(target.events.map(e=>normalizeText(e.title)));
+    for (const priorEvent of item.liveResults || []) {
+      if (!priorEvent.followup || priorEvent.toolId!==news.id || titles.has(normalizeText(priorEvent.title))) continue;
+      const age=ageInDays(priorEvent);
+      if (!priorEvent.date || age>60) continue;
+      const hits=headlineHits(priorEvent.title,news.words);
+      const metrics=matchMetrics({text:priorEvent.title},news.metrics);
+      const qualitative=mean(hits.map(h=>h.weight)),quantitative=mean(metrics.map(m=>m.value));
+      const direction=blend(qualitative,quantitative);
+      if(direction==null) continue;
+      const term=[...hits,...metrics].map(h=>h.term+' ('+(h.weight??h.value)+')').join(', ');
+      target.events.push({...priorEvent,term,age,direction,qualitative,quantitative,credibility:news.credibility});
+    }
+    target.events=target.events.filter(e=>!e.followup).concat(target.events.filter(e=>e.followup).slice(0,40));
+  }
+  for (const r of results) delete r.headlines;
+  const discovery = {records:discoveryIndex(item,results.flatMap(r=>r.events),headlines,selected),
+    searched:[...prior,...searched].slice(-100),latest:searched};
+  return { links: [...item.links], simulated: [], results, discovery };
 }
 
 function inspectLink(node, item) {
@@ -1240,7 +1423,7 @@ function inspectLink(node, item) {
     info.append(element('p', 'Last sweep'));
     if (check.simulated.length) info.append(element('p', 'Simulated feed checks · ' + check.simulated.join(', ')));
     for (const result of check.results) {
-      const outcome = result.unavailable ? 'unavailable' : result.matches.includes(node.url) ? 'domain found' : 'no domain match';
+      const outcome = result.id==='company-links' ? (result.matches.includes(node.url)?'page read':'page unavailable') : result.unavailable ? 'unavailable' : result.matches.includes(node.url) ? 'domain found' : 'no domain match';
       info.append(element('p', result.name + ' · ' + outcome));
     }
     if (!check.simulated.length && !check.results.length) info.append(element('p', 'No active feeds in the last sweep.'));
@@ -1353,6 +1536,8 @@ function showBreakdown(node) {
     info.append(element('p', (period.selectedIndex ? period.value : 'Latest') + ' score · ' + node.score + ' / 100 · ' + captured.length + (captured.length === 1 ? ' scored signal' : ' scored signals')));
   }
   for (const signal of node.signals) {
+    if (signal.followup) info.append(element('p','Follow-up search · '+signal.followup));
+    if (signal.site) info.append(element('p',signal.site+' · Indexed mention · '+(signal.date || 'Undated')));
     info.append(evidenceLink(signal));
     if (signal.text) {
       const excerpt = element('p', signal.text);
@@ -1416,49 +1601,56 @@ function numeric(value) {
   return clean && Number.isFinite(Number(clean)) ? Number(clean) : null;
 }
 
-function structuredTrend(data, names) {
-  if (!data || typeof data !== 'object') return null;
-  const fields = new Map(Object.entries(data).map(([key, value]) => [metricName(key), value]));
-  const label = fields.get('metric') ?? fields.get('stat') ?? fields.get('name');
-  const nested = names.map(name => fields.get(name)).find(value => value != null);
-  if (nested == null && !(typeof label === 'string' && names.includes(metricName(label)))) return null;
-  const values = nested && typeof nested === 'object' ? nested : data;
-  const actual = numeric(values.actual ?? values.current ?? values.value ?? nested);
-  const baseline = numeric(values.expected ?? values.forecast ?? values.consensus ?? values.previous ?? values.prior);
-  if (actual != null && baseline != null) return Math.sign(actual - baseline);
-  const change = numeric(values.change ?? values.delta);
-  return change == null ? null : Math.sign(change);
+function structuredReading(data, names) {
+  if (!data || typeof data !== 'object') return;
+  const fields = new Map(Object.entries(data).map(([key,v])=>[metricName(key),v]));
+  const nested = names.map(n=>fields.get(n)).find(v=>v!=null);
+  const label = data.metric ?? data.stat ?? data.name;
+  if (nested == null && !(typeof label==='string' && names.includes(metricName(label)))) return;
+  const row = typeof nested==='object' && nested ? nested : data;
+  const actual = numeric(row.actual ?? row.current ?? row.value ?? nested);
+  const base = numeric(row.expected ?? row.forecast ?? row.consensus ?? row.previous ?? row.prior);
+  const delta = numeric(row.delta ?? row.change);
+  if (actual!=null && base!=null) return {actual,base};
+  if (delta!=null) return {actual:delta};
+  if (actual!=null) return {actual};
 }
 
-function matchMetrics(record, metrics) {
-  const results = [];
-  const text = record.text.toLowerCase().replace(/(\d),(\d{3})/g, '$1$2')
-    .replace(/[_/:"%]+/g, ' ').replace(/\s+/g, ' ');
-  for (const metric of metrics) {
+function textReading(text,names) {
+  const pattern = new RegExp('\\b(?:'+names.join('|')+')\\b','g');
+  for (const match of text.matchAll(pattern)) {
+    const tail = text.slice(match.index+match[0].length).trim();
+    const pair = tail.match(/^(?:\w+ ){0,3}from ([+-]?\d+(?:\.\d+)?) to ([+-]?\d+(?:\.\d+)?)/);
+    if (pair) return {base:+pair[1],actual:+pair[2]};
+    const vs = tail.match(/^(?:was |at |of )?([+-]?\d+(?:\.\d+)?) (?:vs\.?|versus|compared to) (?:expected |forecast |prior )?([+-]?\d+(?:\.\d+)?)/);
+    if (vs) return {actual:+vs[1],base:+vs[2]};
+    const value = tail.match(/^(?:(up|rose|increased|grew|down|fell|decreased|declined|dropped) (?:by |to )?|of |is |was |at |= )?([+-]?\d+(?:\.\d+)?)(?!\d|\.\d)/);
+    if (value && !(+value[2]>=1900 && +value[2]<=2100)) return {actual:/^(down|fell|decreased|declined|dropped)$/.test(value[1]) ? -Math.abs(+value[2]) : +value[2]};
+    const prefix = text.slice(0,match.index).match(/([+-]?\d+(?:\.\d+)?) percent (?:in )?$/);
+    if (prefix) return {actual:+prefix[1]};
+  }
+}
+
+function matchMetrics(record,metrics) {
+  const results=[];
+  const text=record.text.toLowerCase().replace(/(\d),(?=\d{3})/g,'$1').replace(/(\d)%\s+(?=[a-z]+ growth)/g,'$1 percent ')
+    .replace(/[_/:"%$€£]+/g,' ').replace(/\s+/g,' ');
+  for(const metric of metrics){
     if (!metric.enabled) continue;
-    const name = metricName(metric.term);
+    const name=metricName(metric.term);
     if (!name) continue;
-    const names = [name];
-    if (name === 'inflation cpi') names.push('inflation', 'cpi');
-    if (name === 'pmi index') names.push('pmi');
-    if (name === 'debt ebitda') names.push('debt to ebitda');
-    let trend = structuredTrend(record.data, names) ?? structuredTrend(record.data?.metrics, names);
-    if (trend == null) {
-      // Only inspect numbers immediately attached to this metric.
-      const match = new RegExp('\\b(?:' + names.join('|') + ')\\b').exec(text);
-      if (!match) continue;
-      const tail = text.slice(match.index + match[0].length).trim().split(/[,;!\n}]/)[0];
-      const comparison = tail.match(/^(?:\w+ ){0,3}from ([+-]?\d+(?:\.\d+)?) to ([+-]?\d+(?:\.\d+)?)/);
-      const versus = tail.match(/^(?:was |at |of )?([+-]?\d+(?:\.\d+)?) (?:vs\.?|versus|compared to) (?:expected |forecast |prior )?([+-]?\d+(?:\.\d+)?)/);
-      const movement = tail.match(/^(up|rose|increased|grew|down|fell|decreased|declined|dropped) (?:by |to )?([+-]?\d+(?:\.\d+)?)/);
-      const value = tail.match(/^(?:of |was |at )?([+-]?\d+(?:\.\d+)?)/);
-      if (comparison) trend = Math.sign(Number(comparison[2]) - Number(comparison[1]));
-      else if (versus) trend = Math.sign(Number(versus[1]) - Number(versus[2]));
-      else if (movement) trend = ['up','rose','increased','grew'].includes(movement[1]) ? 1 : -1;
-      else if (value) trend = Math.sign(Number(value[1]) - (name === 'pmi index' ? 50 : 0));
-      else continue;
-    }
-    results.push({ term: metric.term + (trend > 0 ? ' ↑' : trend < 0 ? ' ↓' : ' —'), value: metric.weight * trend });
+    const names=[name,...({'inflation cpi':['inflation','cpi'],'pmi index':['pmi'],'debt ebitda':['debt to ebitda']}[name] || [])];
+    const reading=structuredReading(record.data,names) ?? structuredReading(record.data?.metrics,names) ?? textReading(text,names);
+    if (!reading) continue;
+    const {actual,base}=reading;
+    const points=base == null ? actual-(name==='pmi index'?50:0) :
+      name==='operating margin change'||base===0 ? actual-base : 100*(actual-base)/Math.abs(base);
+
+    const fmt=n=>n.toLocaleString('en-US',{maximumFractionDigits:3});
+    const label=(base==null?'':fmt(base)+' → ')+fmt(actual);
+    const normalized=Math.max(-1, Math.min(1,points/10));
+    const value=normalized*metric.weight;
+    results.push({term:metric.term+' '+label+' · '+fmt(normalized)+' × '+metric.weight,value:Number(value.toFixed(6))});
   }
   return results;
 }
@@ -1488,6 +1680,7 @@ function headlineHits(title, words) {
       const match = terms.find(w => w.tokens.every((t,j) => tokens[i+j] === t));
       if (!match) continue;
       const before = tokens.slice(Math.max(0,i-5),i).join(' ');
+      if (match.term.toLowerCase()==='fine' && /\b(?:doing|just|perfectly|works|working|looks|feeling) $/.test(before+' ')) continue;
       const after = tokens.slice(i+1,i+4).join(' ');
       // "Record" describes magnitude. A loss or slump supplies its own polarity.
       if (match.tokens.join(' ') === 'record' && !/^(?:sales|revenue|profit|profits|earnings|demand|orders)\b/.test(after)) continue;
@@ -1517,7 +1710,8 @@ function parseSource(text) {
   });
 }
 
-async function runTool(tool, item) {
+async function runTool(tool, item, query='') {
+  const headlines=[];
   const started = performance.now();
   const events = [], matches = new Set(), seen = new Set();
   const words = tool.words.filter(word => word.enabled);
@@ -1527,23 +1721,26 @@ async function runTool(tool, item) {
       const sec = url === 'https://data.sec.gov/api/xbrl/companyfacts/';
       const news = url === 'https://news.google.com/rss/search';
       const endpoint = sec || news ? '/feeds/' + (sec ? 'sec' : 'news') + '?ticker=' + encodeURIComponent(item.ticker) : url;
-      const response = await fetch(endpoint, {credentials:'omit', referrerPolicy:'no-referrer',signal:AbortSignal.timeout(sec || news ? 20000 : 4500)});
+      const response = await fetch(endpoint+(news && typeof query==='string' && query ? '&term='+encodeURIComponent(query) : ''), {credentials:'omit', referrerPolicy:'no-referrer',signal:AbortSignal.timeout(sec || news ? 20000 : 4500)});
       if (!response.ok) throw Error('Unavailable');
       for (const record of parseSource(await response.text())) {
         const data = record.data ?? {};
         const title = String(data.title || record.text).slice(0,350);
         const normalized = normalizeText(title);
+        if (news && typeof query==='string' && query && !normalized.includes(normalizeText(query))) continue;
+        if (news && data.publisher && /^https?:\/\//i.test(data.link)) {
+          headlines.push({title,link:data.link,publisher:data.publisher,toolId:tool.id,publicNews:true,date:record.date});
+        }
         if (!sec && !news && ![item.ticker,item.name].some(name => name && normalizeText(record.text).includes(normalizeText(name)))) continue;
-        const custom = item.links.find(link => url === link || String(data.link || record.text).includes(new URL(link).hostname.replace(/^www\./,'')));
-        if (custom) matches.add(custom);
-        const hits = headlineHits(title, words);
+
+        const hits = sec ? [] : headlineHits(title.replace(/\b(?:revenue|free cash flow|gdp) growth\b/gi,''), words);
         const metrics = matchMetrics(record, tool.metrics);
         const qualitative = mean(hits.map(hit => hit.weight));
         const quantitative = mean(metrics.map(hit => hit.value));
         const direction = blend(qualitative,quantitative);
         if (direction == null || seen.has(normalized)) continue;
         seen.add(normalized);
-        const branch = [custom ? {name:new URL(custom).hostname,type:'Custom Link',url:custom} :
+        const branch = [
           {name:sec ? 'SEC financials' : news ? 'Company news' : new URL(url).hostname,type:'Source'},
           {name:String(data.label || data.publisher || metrics[0]?.term || hits[0].term).slice(0,60),type:sec ? 'Metric' : 'Publisher'},
           {name:sec ? data.form + ' · ' + data.date : title,type:sec ? 'Filing' : 'Headline'}];
@@ -1556,7 +1753,7 @@ async function runTool(tool, item) {
       }
     } catch { failures++; }
   }
-  return {id:tool.id,name:tool.name,matches:[...matches],unavailable:failures===tool.urls.length,
+  return {id:tool.id,name:tool.name,headlines,matches:[...matches],unavailable:failures===tool.urls.length,
     seconds:(performance.now()-started)/1000,failures,events};
 }
 
@@ -1690,6 +1887,11 @@ function showWorkshop() {
   const title = quantitative ? 'Quantitative' : 'Qualitative';
   byId('workTitle').textContent = table ? title : tool.name;
   if (table) {
+    byId('metricHint').hidden = !quantitative;
+    byId('bulk').open = false;
+    byId('bulk').querySelector('summary').textContent = quantitative ? 'Paste stats & weights' : 'Paste words & weights';
+    byId('pasteWeights').value = '';
+    byId('pasteWeights').placeholder = quantitative ? 'Revenue growth % +0.75\nInflation -0.6' : 'trade deal +0.75\nshortage -0.6';
     byId('termColumn').textContent = quantitative ? 'Stat / Metric' : 'Word / Signal';
     byId('addWord').setAttribute('aria-label', quantitative ? 'Add Stat' : 'Add Word');
     byId('term').placeholder = quantitative ? 'Stat name' : 'Word';
@@ -1699,7 +1901,7 @@ function showWorkshop() {
     byId('wordOwner').textContent = tool?.name || byId('toolName').value || 'New sweeper';
     byId('findWord').value = '';
     byId('addWord').reset();
-    byId('wordStatus').textContent = tool ? 'Changes save automatically.' : 'Save the sweeper in the builder to keep these weights.';
+    byId('wordStatus').textContent = tool ? 'Changes save automatically.' : 'Save the sweeper in Sweeper Maker to keep these weights.';
     renderWeights();
   } else {
     const stats = tool.stats;
@@ -1750,8 +1952,25 @@ function saveWeights(next) {
     if (weightKey() === 'metrics') draftMetrics = next;
     else draftWords = next;
   }
-  byId('wordStatus').textContent = owner ? 'Weights saved.' : 'Draft updated. Save the sweeper in the builder.';
+  byId('wordStatus').textContent = owner ? 'Weights saved.' : 'Draft updated. Save the sweeper in Sweeper Maker.';
 }
+byId('applyPaste').onclick = () => {
+  const rows = new Map(activeRows().map(w=>[w.term.toLowerCase(),w]));
+  const lines = byId('pasteWeights').value.trim().split(/\n/);
+  for (const [i,line] of lines.entries()) {
+    if (!line.trim() && lines.length>1) continue;
+    const parts = line.trim().match(/^(.{1,100}?)[\s,:;=]+([+-]?(?:\d+\.?\d*|\.\d+))$/);
+    if (!parts || Math.abs(Number(parts[2]))>1) {
+      byId('wordStatus').textContent = 'Check line '+(i+1)+'. Enter a term and weight between -1 and 1.';
+      return;
+    }
+    const term=parts[1].trim(), key=term.toLowerCase();
+    rows.set(key,{...rows.get(key),term,weight:Number(parts[2]),enabled:true});
+  }
+  saveWeights([...rows.values()]);
+  byId('findWord').value='';
+  renderWeights();
+};
 function renderWeights() {
   const rows = byId('wordRows');
   const filter = byId('findWord').value.trim().toLowerCase();
@@ -1823,14 +2042,12 @@ if (newsTool && companies.some(item => item.liveResults?.some(s => !s.toolId && 
       const term = [...hits,...metrics].map(h => h.term+' ('+(h.weight ?? h.value)+')').join(', ');
       return direction == null ? [] : [{...signal,toolId:newsTool.id,term,qualitative,quantitative,direction}];
     });
-    const root = buildTree({...item,liveResults})[0];
+    const root = buildTree({...item,liveResults},false)[0];
     const signals = root.signals;
     const scores = lambdas.map((_,i) => scoreTree(root,signals,i).score);
     return {...item,liveResults,scores,score:scores[0],previousScores:null};
   }));
 }
-draftKit = defaultFeeds();
 renderTools();
-renderMakerKit();
 window.addEventListener('hashchange', showPage);
 showPage();
