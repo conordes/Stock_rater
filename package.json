@@ -1,0 +1,7 @@
+{
+  "name": "Stock_rater",
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs"
+  }
+}
