@@ -11,7 +11,7 @@ const assets = new Map([
   ['/style.css', ['style.css', 'text/css']],
   ['/app.js', ['app.js', 'text/javascript']]
 ]);
-const port = Number(process.env.STOCK_RATER_PORT ?? 4173);
+const port = Number(process.env.PORT ?? process.env.STOCK_RATER_PORT ?? 4173);
 
 function readBody(request, limit) {
   return new Promise((resolve, reject) => {
@@ -133,6 +133,6 @@ createServer(async (request, response) => {
   } catch {
     response.writeHead(500).end('Could not read application asset.');
   }
-}).listen(port, '127.0.0.1', () => {
-  console.log('Stock rater running at http://127.0.0.1:' + port);
+}).listen(port, '0.0.0.0', () => {
+  console.log('Stock rater running at http://0.0.0.0:' + port);
 });
