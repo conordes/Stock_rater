@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#101214">
+<title>Stock rater</title>
+<link rel="stylesheet" href="style.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<header class="top"><div class="top-inner"><div class="brand"><span class="mark" aria-hidden="true">▂▅▇</span><h1>Stock rater</h1></div><span class="local"><i></i> Local workspace</span></div></header>
+<main>
+  <nav aria-label="Workspace">
+    <a href="#maker">Company Maker</a><a href="#table">Companies Table</a>
+  <a href="#builder">Sweeper Builder</a>
+  </nav>
+  <section id="maker">
+  <div class="intro"><h2>Company Maker</h2></div>
+  <div class="layout">
+    <section class="panel editor" aria-labelledby="editor-title">
+      <div class="panel-heading"><h3 id="editor-title">Company profile</h3><button type="button" class="quiet" id="new">＋ New company</button></div>
+      <form id="company">
+        <div class="fields">
+          <div><label for="name">Company name</label><input id="name" required placeholder="e.g. ASML" autocomplete="off"></div>
+          <div><label for="ticker">Ticker initials</label><input id="ticker" maxlength="8" placeholder="ASML"></div>
+          <div><label for="url">Custom links</label><div class="entry"><input id="url" inputmode="url" placeholder="https://example.com" autocomplete="off"><button type="button" id="add-url">＋ Add link</button></div><ul id="links" class="links" aria-label="Source links"></ul></div>
+          <div><label for="notes">Research notes</label><textarea id="notes" placeholder="Paste raw company data or write your research notes here…"></textarea></div>
+          <div><label for="tag">Custom tags</label><div class="entry"><input id="tag" placeholder="e.g. Semiconductors" autocomplete="off"><button type="button" id="add-tag">＋ Add tag</button></div><ul id="tags" class="tags" aria-label="Company tags"></ul></div>
+          <fieldset>
+            <legend>Built-in Base Sources</legend>
+            <label class="source"><input type="checkbox" id="government" checked><span>Country &amp; Geopolitical Intelligence
+              <small>Real-Time Events · ACLED, GDELT Project, ReliefWeb (UN OCHA)</small>
+              <small>Government Advisories · UK FCDO, U.S. Department of State</small>
+              <small>Macro &amp; Trade Data · IMF PortWatch, World Bank Open Data (Data360), UNCTAD Data Hub, IMF Data Portal, OECD Data, Our World in Data</small></span></label>
+            <label class="source"><input type="checkbox" id="market" checked><span>Company, Filings &amp; Financial Sources<small>SEC EDGAR (US filings), UK Companies House / RNS, PR Newswire / GlobeNewswire, OpenCorporates, public market quote feeds</small></span></label>
+            <label class="source"><input type="checkbox" id="supplier" checked><span>Supplier &amp; Partner Tracking<small>Supply-chain disclosures, press releases, partner/customer mentions, trade/shipping links</small></span></label>
+          </fieldset>
+          <fieldset><legend>Equipped Sweepers</legend><div class="equipment" id="makerKit"></div><output class="estimate" id="makerTime"></output></fieldset>
+          <div>
+            <label for="depth">Crawl Depth (1–100)</label>
+            <input id="depth" type="number" min="1" max="100" value="2" aria-describedby="warning">
+            <p id="warning" role="alert" hidden>Depth follows links on the same site as each sweeper URL and reads at most 16 pages. Higher depth takes longer.</p>
+          </div>
+        </div>
+        <div class="actions"><button class="primary" type="submit">Save company</button><button type="button" id="load" disabled>Load selected</button><span role="status" id="status"></span></div>
+      </form>
+    </section>
+    <aside class="panel library" aria-labelledby="saved-title">
+      <div class="panel-heading"><h3 id="saved-title">Saved Companies</h3><span id="count" class="count"></span></div>
+      <div class="library-body"><label class="search"><span aria-hidden="true"></span><input id="search" type="search" aria-label="Search saved companies" placeholder="Search companies…"></label><ul id="saved"></ul></div>
+    </aside>
+  </div>
+  </section>
+  <section id="table" hidden>
+    <div class="intro"><h2>Companies Table</h2><p>USD prices · Weighted scores after sweeping · Scores from matched sources</p></div>
+    <div class="board">
+      <section class="panel">
+        <div class="tools">
+          <input type="search" id="query" aria-label="Search companies or tickers" placeholder="Search companies or tickers…">
+          <select id="period" aria-label="Timeframe">
+            <option selected>Since last sweep</option>
+            <optgroup label="Score previews">
+              <option>Day</option><option>Week</option><option>Month</option><option>Quarter</option><option>Year</option>
+            </optgroup>
+          </select>
+          <button id="daily" aria-pressed="false">Daily auto-sweep · Off</button>
+        </div>
+        <p class="comparison-note" id="comparisonNote"></p>
+        <table aria-label="Companies"><thead><tr><th>Company</th><th>Stats</th><th>Stock Rater Score</th></tr></thead><tbody id="rows"></tbody></table>
+        <p class="empty" id="empty" hidden>No matching companies.</p>
+      </section>
+      <aside class="panel filters">
+        <div class="panel-heading"><h3>Filters</h3><button class="quiet" id="reset">Reset</button></div>
+        <div class="fields">
+          <div><label for="tagFilter">Tag</label><select id="tagFilter"></select></div>
+          <div><label for="direction">Rating direction</label><select id="direction"><option value="">All directions</option><option>Up</option><option>Down</option><option>Flat</option></select></div>
+          <div><label for="country">Country</label><select id="country"></select></div>
+          <div><label for="rangeFilter">Score Range</label><select id="rangeFilter">
+            <option value="">All scores</option><option value="Good">Strong (65–100)</option><option value="Mixed">Mixed (40–64)</option><option value="Bad">Weak (0–39)</option>
+          </select></div>
+          <div><label for="sectorFilter">Sector</label><select id="sectorFilter"></select></div>
+          <div><label for="sweeperFilter">Equipped Sweeper</label><select id="sweeperFilter"></select></div>
+          <details class="extra"><summary>More filters</summary>
+            <div><label for="moveFilter">Since last sweep</label><select id="moveFilter">
+              <option value="">All moves</option><option value="big">Biggest movers (±5+)</option><option value="Up">Rising</option><option value="Down">Falling</option><option>Flat</option>
+            </select></div>
+            <div><label for="splitFilter">Words vs. stats</label><select id="splitFilter">
+              <option value="">All signals</option><option value="both">Opposite directions</option><option value="positive">Good news, weak stats</option><option value="negative">Bad news, strong stats</option>
+            </select></div>
+            <div><label for="depthFilter">Sweep depth</label><select id="depthFilter">
+              <option value="">All depths</option><option value="direct">1–2 · Direct</option><option value="chain">3–5 · Supply chain</option><option value="deep">6+ · Deep exposure</option>
+            </select></div>
+            <div><label for="freshFilter">Last swept</label><select id="freshFilter">
+              <option value="">Any time</option><option value="day">Last 24 hours</option><option value="week">Last 7 days</option><option value="stale">Stale (over 30 days)</option><option value="unknown">Unknown / never</option>
+            </select></div>
+            <div><label for="themeFilter">Risk theme</label><select id="themeFilter">
+              <option value="">All themes</option><option>Tariffs / Trade</option><option>Regulation</option><option>Supply Chain</option><option>Earnings / Guidance</option><option>Subsidies</option>
+            </select></div>
+            <div><label for="sizeFilter">Connected entities</label><select id="sizeFilter">
+              <option value="">All sizes</option><option value="high">High (50+)</option><option value="medium">Medium (15–49)</option><option value="simple">Simple (under 15)</option>
+            </select></div>
+            <div><label for="linkFilter">Has custom links</label><select id="linkFilter"><option value="">Either</option><option>Yes</option><option>No</option></select></div>
+          </details>
+        </div>
+      </aside>
+    </div>
+  </section>
+  <section id="builder" hidden>
+    <div class="intro"><h2>Sweeper Builder</h2></div>
+    <div class="layout">
+      <form class="panel" id="toolForm">
+        <div class="panel-heading"><h3 id="toolTitle">Sweeper</h3><button class="quiet" type="reset">New sweeper</button></div>
+        <div class="fields">
+          <div><label for="toolName">Sweeper Name</label><input id="toolName" required maxlength="80" placeholder="EU Trade &amp; Tariff Tracker"></div>
+          <div><label for="note">Description</label><textarea id="note" maxlength="400" placeholder="What does this sweeper track?"></textarea></div>
+          <div><label for="cred">Source Credibility Weight</label><input type="number" id="cred" min="0.5" max="1.5" step="any" required value="1"></div>
+          <div><label for="endpoint">Source Links</label><div class="entry"><input id="endpoint" type="url" placeholder="https://example.org/feed"><button type="button" id="addSource">+ Add link</button></div><ul class="links" id="sourceList"></ul></div>
+          <div class="pair"><button type="button" id="editWords">Qualitative</button><button type="button" id="editMetrics">Quantitative</button></div>
+        </div>
+        <div class="actions"><button class="primary">Save Sweeper</button><span id="toolStatus" role="status"></span></div>
+      </form>
+      <aside class="panel"><div class="panel-heading"><h3>Sweepers</h3><span class="count" id="toolCount"></span></div><ul id="toolList" class="library-body"></ul></aside>
+    </div>
+  </section>
+  <section id="workshop" hidden>
+    <a class="back" href="#builder">← Back to Sweeper Builder</a>
+    <div class="headline"><h2 id="workTitle"></h2></div>
+    <div id="bio" class="panel fields"></div>
+    <div id="words" class="panel" hidden>
+      <div class="panel-heading"><h3 id="wordOwner"></h3><input type="search" id="findWord" aria-label="Search words" placeholder="Search words…"></div>
+      <form id="addWord">
+        <input id="term" aria-label="Word" placeholder="Word" required maxlength="100">
+        <input id="weight" type="number" aria-label="Weight (-1 to +1)" placeholder="Weight (-1 to +1)" min="-1" max="1" step="any" required>
+        <button class="primary">+ Add</button>
+      </form>
+      <p id="wordStatus" role="status"></p>
+      <table><thead><tr><th id="termColumn">Word / Signal</th><th>Weight (−1 to +1)</th><th>Toggle / Remove</th></tr></thead><tbody id="wordRows"></tbody></table>
+    </div>
+  </section>
+  <section id="detail" hidden>
+    <a class="back" href="#table">← Back to Companies Table</a>
+    <div class="headline"><span class="symbol" id="monogram"></span><h2 id="detailName"></h2><span id="quote"></span></div>
+    <fieldset><legend>Equipped Sweepers</legend><div class="equipment" id="detailKit"></div></fieldset>
+    <div class="controls"><div><strong>Stats</strong> <span id="stats"></span></div>
+      <div class="sweep-controls">
+        <output class="estimate" id="detailTime"></output><label for="sweepDepth">Sweep Depth</label>
+        <input id="sweepDepth" type="number" min="1" max="100" aria-describedby="depthWarning">
+        <button class="primary" id="run">Sweep</button>
+      </div>
+    </div>
+    <p id="depthWarning" role="alert" hidden></p>
+    <section class="panel financials" id="financials" hidden></section>
+    <div id="progress" hidden><progress max="100" value="0"></progress><p role="status" id="stage"></p></div>
+    <section class="panel tree-panel">
+      <div class="panel-heading">
+        <div><h3>Connection Tree</h3><small id="scoreMode">Sample connections · Weighted signals</small></div>
+        <div class="rating"><small>Stock Rater Score</small><div id="score"></div></div>
+      </div>
+
+      <div class="canvas">
+        <div id="tree"></div>
+        <div class="zoom-tools" role="group" aria-label="Tree view">
+          <button id="minus" aria-label="Zoom out">−</button>
+          <output id="zoomValue"></output>
+          <button id="plus" aria-label="Zoom in">+</button>
+          <button id="fit">Reset / Fit</button>
+          <button id="collapse" hidden>Collapse</button>
+        </div>
+      </div>
+      <div id="inspector" hidden><div id="info"></div><button class="quiet" id="dismiss" aria-label="Close inspector">✕</button></div>
+    </section>
+    <details><summary>Saved links</summary><ul id="sources"></ul></details>
+  </section>
+</main>
+</body>
+</html>
