@@ -14,7 +14,8 @@ body { margin: 0; }
 .top-inner, .brand, .local, .panel-heading, .actions { display: flex; align-items: center; }
 .top-inner, .panel-heading { justify-content: space-between; }
 .top-inner { min-height: 70px; }
-.brand { gap: 12px; }
+.brand { gap:12px; font-size:19px; letter-spacing:-.4px; font-weight:700; text-decoration:none; color:inherit; }
+.brand:focus-visible { outline:2px solid var(--mint); outline-offset:5px; border-radius:9px; }
 .mark { display: grid; place-items: center; border-radius: 9px; width: 36px; height: 36px; background: #1d392f; color: var(--mint); font-size: 15px; letter-spacing: 1px; }
 h1, h2, h3, p, ul { margin: 0; }
 h1 { font-size: 19px; letter-spacing: -.4px; }
@@ -354,3 +355,41 @@ main nav svg { width:19px; height:19px; fill:none; stroke:currentColor; stroke-w
 #info > a { display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 #info { min-width:0; }
 #tree .node small { display:block; font-size:10px; color:inherit; }
+
+/* Landing and guide */
+#welcome { width:min(1280px,90%); margin:auto; }
+#welcome a { color:inherit; text-decoration:none; }
+.welcome-header,.entry-actions,.entry-actions a { display:flex; align-items:center; }
+.welcome-header { height:96px; justify-content:flex-end; }
+.pitch span,.steps small { color:var(--mint); }
+#landing { min-height:calc(100svh - 96px); display:grid; grid-template-columns:1.38fr 1fr; gap:6%; align-items:center; padding:30px 0 12vh; }
+.market { width:100%; background:radial-gradient(ellipse,#18362c55,transparent 72%); }
+.sprout { transition:filter .2s; outline:none; }
+.sprout:hover,.sprout:focus-visible { filter:drop-shadow(0 0 9px #82e5bc60) brightness(1.24); }
+.pitch h1,#guide h1 { font-size:clamp(38px,4.65vw,67px); line-height:1.06; letter-spacing:-.055em; font-weight:720; }
+.pitch p,.steps p { color:#b4bec1; line-height:1.6; }
+.pitch p { margin:24px 0 32px; max-width:43ch; font-size:clamp(16px,1.27vw,19px); }
+.entry-actions { gap:12px; flex-wrap:wrap; }
+.entry-actions a { justify-content:center; font-size:15px; font-weight:620; padding:0 23px; height:49px; border-radius:9px; border:1px solid #3a4345; background:#191e20; }
+#welcome .entry-actions a:first-child { background:var(--mint); color:#0c251d; border-color:transparent; }
+.entry-actions span { font-size:21px; margin-left:14px; color:inherit; }
+.entry-actions a:hover { filter:brightness(1.13); }
+#guide { max-width:900px; margin:20px auto 60px; }
+#welcome #guide>a { color:var(--muted); }
+#welcome #guide>a:hover { color:var(--mint); }
+#guide h1 { margin:24px 0 32px; font-size:44px; }
+.steps { display:grid; grid-template-columns:1fr 1fr; gap:16px; margin-bottom:28px; }
+.steps article { background:#181b1d; border:1px solid var(--line); border-radius:14px; padding:25px; }
+.steps small { font:600 15px monospace; }
+.steps h2 { font-size:21px; letter-spacing:-.5px; margin:16px 0 9px; }
+@media(max-width:900px) {
+  #landing { grid-template-columns:1fr; gap:28px; padding:20px 0 52px; justify-items:center; align-content:center; }
+  .welcome-header { height:70px; }
+  .market { max-width:490px; }
+  .pitch { text-align:center; }
+  .pitch h1 { font-size:clamp(37px,7vw,52px); }
+  .pitch p { margin:16px auto 22px; }
+  .pitch .entry-actions { justify-content:center; }
+  .entry-actions a { padding:0 16px; }
+}
+@media(max-width:640px) { .steps { grid-template-columns:1fr; } }

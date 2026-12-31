@@ -1,3 +1,14 @@
+const API_BASE = window.location.hostname.includes('onrender.com') || window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1'
+  ? ''
+  : 'https://stock-rater-rtoj.onrender.com';
+
+// Give requests made during a cold start extra time without blocking rendering.
+let warmingUp = true;
+fetch(API_BASE + '/health').catch(() => {}).finally(() => { warmingUp = false; });
+function requestTimeout(ms) {
+  return AbortSignal.timeout(ms + (warmingUp ? 55000 : 0));
+}
+
 const key = 'stock-rater.companies.v1';
 const byId = id => document.getElementById(id);
 const form = byId('company');
@@ -281,14 +292,22 @@ function setOptions(select, label, values) {
 }
 
 function showPage() {
+  const home = !location.hash || location.hash === '#home';
+  const guide = location.hash === '#guide';
+  byId('welcome').hidden = !home && !guide;
+  byId('landing').hidden = !home;
+  byId('guide').hidden = !guide;
+  document.querySelector('.top').hidden = home || guide;
+  document.querySelector('main').hidden = home || guide;
+  document.title = guide ? 'How to Use · Stock rater' : 'Stock rater';
   const workshop = showWorkshop();
   const builderOpen = location.hash === '#builder';
   byId('builder').hidden = !builderOpen;
-  const tableOpen = !location.hash || location.hash === '#table';
+  const tableOpen = location.hash === '#table';
   const current = companies.find(item => location.hash === '#company/' + encodeURIComponent(item.id));
   byId('detail').hidden = !current;
   if (current) renderDetail(current);
-  byId('maker').hidden = workshop || builderOpen || tableOpen || Boolean(current);
+  byId('maker').hidden = home || guide || workshop || builderOpen || tableOpen || Boolean(current);
   byId('table').hidden = !tableOpen;
   for (const link of document.querySelectorAll('nav a')) {
     link.setAttribute('aria-current', link.hash === (builderOpen || workshop ? '#builder' : tableOpen || current ? '#table' : '#maker') ? 'page' : 'false');
@@ -729,11 +748,11 @@ function renderDetail(item) {
   };
 }
 
-async function fetchQuote(item) {
+async function fetchQuote(item, signal) {
   if (item.ticker) {
     try {
-      const response = await fetch('/quote?ticker=' + encodeURIComponent(item.ticker), {
-        signal: AbortSignal.timeout(4000), cache: 'no-store'
+      const response = await fetch(API_BASE + '/quote?ticker=' + encodeURIComponent(item.ticker), {
+        signal: AbortSignal.any([requestTimeout(4000), signal]), cache: 'no-store'
       });
       if (response.ok) {
         const { price } = await response.json();
@@ -760,10 +779,10 @@ async function sweep(item) {
   let ticker = item.ticker;
   if (!ticker && tools.some(t=>equipped(item).includes(t.id) && t.urls.some(isFeed))) {
     stage.textContent='Looking up the company…';
-    try { ticker=(await (await fetch('/ticker?name='+encodeURIComponent(item.name))).json()).ticker; } catch {}
+    try { ticker=(await (await fetch(API_BASE + '/ticker?name=' + encodeURIComponent(item.name), { signal: AbortSignal.any([requestTimeout(8000), signal]) })).json()).ticker; } catch {}
   }
   const target = {...item,ticker};
-  const quote = fetchQuote(target);
+  const quote = fetchQuote(target, signal);
   let progressText = '';
   const checks = checkSources(target, update => {
     progressText=update.stage;
@@ -1222,7 +1241,7 @@ async function readCustomSites(item, tasks, onEvent, selected, signal) {
   };
 
   try {
-    const response = await fetch('/crawl', {
+    const response = await fetch(API_BASE + '/crawl', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal, body: JSON.stringify({ depth: item.depth ?? 2, tasks, visited:item.discovery?.visited || [] })
@@ -1782,9 +1801,9 @@ async function runTool(tool, item, query='', signal) {
         continue;
       }
       const params=new URLSearchParams({ticker:item.ticker||'',name:item.name});
-      const endpoint='/feeds/'+(sec?'sec':'news')+'?'+params;
+      const endpoint = API_BASE + '/feeds/'+(sec?'sec':'news')+'?'+params;
       if(news) check.link=newsFeed+'?q='+encodeURIComponent(item.name);
-      const response = await fetch(endpoint+(news && typeof query==='string' && query ? '&term='+encodeURIComponent(query) : ''), {credentials:'omit', referrerPolicy:'no-referrer',signal:AbortSignal.any([AbortSignal.timeout(20000),...(signal?[signal]:[])])});
+      const response = await fetch(endpoint+(news && typeof query==='string' && query ? '&term='+encodeURIComponent(query) : ''), {credentials:'omit', referrerPolicy:'no-referrer',signal:AbortSignal.any([requestTimeout(20000),...(signal?[signal]:[])])});
       if (!response.ok) throw Error('Unavailable');
       for (const record of parseSource(await response.text())) {
         const data = record.data ?? {};

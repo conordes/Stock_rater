@@ -87,7 +87,18 @@ function crawlPages(request, response) {
 }
 
 createServer(async (request, response) => {
+  response.setHeader('Access-Control-Allow-Origin', '*');
+  response.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  response.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  if (request.method === 'OPTIONS') {
+    response.writeHead(204).end();
+    return;
+  }
   const url = new URL(request.url, 'http://localhost');
+  if (url.pathname === '/health') {
+    response.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' }).end('ok');
+    return;
+  }
   if (url.pathname === '/ticker') {
     const normalize = s => s.toLowerCase().replace(/[.,]/g,'').replace(/\s+(incorporated|inc|corp|corporation|ltd|plc|nv|co|limited)$/,'').trim();
     const name = normalize(url.searchParams.get('name') || '');
