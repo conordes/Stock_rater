@@ -60,14 +60,15 @@ async function secRecords(ticker) {
 
 export async function liveFeed(url, response) {
   const ticker = url.searchParams.get('ticker') ?? '';
-  if (!/^[A-Z][A-Z0-9.-]{0,7}$/.test(ticker)) return response.writeHead(400).end();
+  const company = (url.searchParams.get('name') || '').replace(/[^\p{L}\p{N} &.-]/gu,' ').trim().slice(0,100);
+  if (!/^[A-Z][A-Z0-9.-]{0,7}$/.test(ticker) && !(company && url.pathname === '/feeds/news')) return response.writeHead(400).end();
   try {
     if (url.pathname === '/feeds/sec') {
       const records = await secRecords(ticker);
       return response.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(JSON.stringify(records));
     }
     const rss = new URL('https://news.google.com/rss/search');
-    const search = names[ticker] ?? '"' + ticker + '" stock';
+    const search = names[ticker] ?? (company ? '"' + company + '"' : '"' + ticker + '" stock');
     const term = url.searchParams.get('term') || '';
     if (term && !/^[\p{L}\p{N} -]{2,55}$/u.test(term)) return response.writeHead(400).end();
     rss.search = new URLSearchParams({q: search + (term ? ' "' + term + '"' : '') + ' when:60d', hl:'en-US', gl:'US', ceid:'US:en'});

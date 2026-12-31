@@ -133,6 +133,6 @@ createServer(async (request, response) => {
   } catch {
     response.writeHead(500).end('Could not read application asset.');
   }
-}).listen(port, '0.0.0.0', () => {
-  console.log('Stock rater running at http://0.0.0.0:' + port);
+}).listen(port, process.env.STOCK_RATER_HOST || '0.0.0.0', () => {
+  console.log('Stock rater running at http://' + (process.env.STOCK_RATER_HOST || '0.0.0.0') + ':' + port);
 });

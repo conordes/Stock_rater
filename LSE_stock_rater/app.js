@@ -436,7 +436,7 @@ function quoteLabel(item) {
 }
 
 // Keep a bounded, company-specific index. Only public news terms go to search.
-const fillerTerms = new Set(('now than then that these those their there some when where who which whose whom why how what just way ways still only even really very too much many most best better biggest worst top long every all any few big good bad great next last another other final full high low old ever never again for and off out over into under about after before but had have has been being was were does did do will would should can could might must may you your his her our they them its itself are here this with without while since until back near across between during against through despite amid ahead makes make made making getting get gets got take takes need needs want wants see sees shows show know worth find coming comes come gives give buy sell hold keep date time watch look looks like reports report reveals says said according plans set ready expected expectations starts latest month day days week year years today tomorrow yesterday going money million billion trillion stock stocks share shares price market markets company new news investor investors analyst analysts business wall street finance update live review fine record filing press release support skip main content footer site map contact store home faq terms privacy learn more read linked exit data page access view').split(' '));
+const fillerTerms = new Set(('to of if so no we up on in an at it by as is he me my now than then that these those their there some when where who which whose whom why how what just way ways still only even really very too much many most best better biggest worst top long every all any few big good bad great next last another other final full high low old ever never again for and off out over into under about after before but had have has been being was were does did do will would should can could might must may you your his her our they them its itself are here this with without while since until back near across between during against through despite amid ahead makes make made making getting get gets got take takes need needs want wants see sees shows show know worth find coming comes come gives give buy sell hold keep date time watch look looks like reports report reveals says said according plans set ready expected expectations starts latest month day days week year years today tomorrow yesterday going money million billion trillion stock stocks share shares price market markets company new news investor investors analyst analysts business wall street finance update live review fine record filing press release support skip main content footer site map contact store home faq terms privacy learn more read linked exit data page access view').split(' '));
 function usableTerm(term) {
   return !fillerTerms.has(term.toLowerCase()) && !/^\d+$/.test(term);
 }
@@ -496,7 +496,11 @@ function relationTree(item, nodes, events) {
   const records = item.discovery?.records;
   const limit = item.depth ?? 2;
   if (!records?.length || limit<2) return;
-  const current = new Map(events.map(e=>[e.link,e]));
+  const current = new Map();
+  for (const e of events) {
+    if(!current.has(e.link)) current.set(e.link,[]);
+    current.get(e.link).push(e);
+  }
   const index = new Map();
   for (const r of records) {
     if (r.toolId==='company-links' && !item.links.includes(r.seed)) continue;
@@ -554,7 +558,7 @@ function relationTree(item, nodes, events) {
       for (const d of rollup(child)) refs.add(d);
       node.size+=child.size;
     }
-    const signals = [...refs].map(d=>current.get(d.link) || {...d,info:true});
+    const signals = [...refs].flatMap(d=>current.get(d.link) || []);
     const summary = scoreTree({children:[]},signals.map(e=>({...e,path:'root'})),scoreIndex());
     Object.assign(node,{signals,score:summary.score,rating:summary.rating,qualitative:summary.qualitative,quantitative:summary.quantitative});
     return refs;
@@ -577,19 +581,21 @@ function buildTree(item, includeRelations=true) {
     }
     return node;
   }
-  item.links.forEach((url, index) => child(root, (index + 1) + ' · ' + new URL(url).hostname, 'Custom Link', url));
+
   const events = [];
   for (const signal of item.liveResults ?? []) {
+    if (signal.info || !Number.isFinite(signal.direction)) continue;
     let parent = root;
     let path = 'root';
     for (const part of signal.branch.slice(0, item.depth ?? 2)) {
-      parent = child(parent, part.name, part.type, part.url);
+      const feedName = parent===root && part.type==='Source' && !part.url ? signal.tool : '';
+      parent = child(parent, feedName || part.name, part.type, part.url);
       path += '/' + (parent.url || parent.name);
     }
     events.push({ ...signal, path, depth: parent.level });
   }
   scoreTree(root, events, scoreIndex());
-  if (includeRelations) relationTree(item,nodes,events);
+  if (includeRelations) { relationTree(item,nodes,events); return scoredBranches(root); }
   return nodes;
 }
 
@@ -603,55 +609,73 @@ function evidenceLink(signal) {
   return link;
 }
 
-function renderEvidence(item) {
-  const panel = byId('financials');
-  const signals = item.liveResults ?? [];
-  panel.hidden = !signals.length;
-  panel.replaceChildren();
-  if (!signals.length) return;
-  const heading = element('div', '', 'panel-heading');
-  heading.append(element('h3', 'Sweep evidence · ' + signals.length + (signals.length === 1 ? ' reading' : ' readings')),
-    element('small', new Date(item.evidenceAt).toLocaleString()));
-  panel.append(heading);
-  const records = element('div', '', 'records');
-  for (const signal of signals) {
-    const line = element('div', '', 'record');
-    const description = element('div', '');
-    description.append(evidenceLink(signal), element('small', [signal.date, signal.tool, signal.term,
-      'Credibility ' + signal.credibility].filter(Boolean).join(' · ')));
-    if (signal.text) {
-      const excerpt = element('p', signal.text.slice(0, 420));
-      excerpt.className = 'excerpt';
-      description.append(excerpt);
-    }
-    const tone = signal.info ? '' : signal.direction > 0 ? 'Up' : signal.direction < 0 ? 'Down' : 'Flat';
-    line.append(description, element('strong', signal.info ? 'Text' : (signal.direction > 0 ? '+' : '') + signal.direction.toFixed(2), tone));
-    records.append(line);
+function renderSources(item) {
+  const list=byId('sources');
+  list.replaceChildren();
+  const feeds=[...tools.filter(t=>equipped(item).includes(t.id)),{id:'company-links',name:'Custom links',urls:item.links}];
+  for (const feed of feeds) for (const url of feed.urls) {
+    const result=item.sourceChecks?.results?.find(r=>r.id===feed.id);
+    const check=result?.checks?.find(c=>c.url===url);
+    const row=element('li','');
+    const label=feed.name+' · '+new URL(url).hostname;
+    const source=evidenceLink({title:label,link:check?.link||url});
+    source.title=url;
+    row.append(source,element('span',check?.status || 'Run Sweep to check'));
+    list.append(row);
   }
-  panel.append(records);
+  byId('sourceSummary').textContent='Sweep sources ('+list.childElementCount+') · '+feeds.filter(t=>t.urls.length && !t.id.startsWith('company-links')).length+' sweepers · '+item.links.length+(item.links.length===1?' custom link':' custom links');
+}
+
+function factorsFor(signal) {
+  if (signal.factors) return signal.factors;
+  // Older snapshots store formatted matches only.
+  return Array.from((signal.term||'').matchAll(/(?:^|, )(.+?) \(([+-]?[\d.]+)\)(?=, |$)/g),m=>({
+    label:m[1],value:Number(m[2]),type:m[1].includes('×') || /[↑↓]/.test(m[1]) || signal.qualitative==null ? 'Metric' : 'Word'
+  }));
+}
+function factors(hits,metrics) {
+  return [...hits.map(w=>({type:'Word',label:w.term,value:w.weight})),
+    ...metrics.map(m=>({type:'Metric',label:m.term,value:m.value}))];
+}
+function signed(n) { return (n>0?'+':'')+Number(n.toFixed(4)); }
+
+// Presentation only. Factors never enter the company calculation a second time.
+function scoredBranches(root) {
+  const visible=[];
+  function visit(node) {
+    visible.push(node);
+    node.signals=node.signals.filter(s=>!s.info && Number.isFinite(s.direction));
+    node.children=node.children.filter(child=>Number.isFinite(child.score) && child.signals.some(s=>!s.info));
+    for (const child of node.children) visit(child);
+    const direct=node.refs ? node.signals.filter(s=>node.refs.some(d=>d.link===s.link)) :
+      node.signals.filter(s=>s.path===node.path);
+    if (node.type!=='Shared term' || !node.children.length) {
+      const byMatch=new Map();
+      for (const signal of direct) for (const f of factorsFor(signal)) {
+        const key=JSON.stringify(f);
+        if (!byMatch.has(key)) byMatch.set(key,{f,signals:new Set()});
+        byMatch.get(key).signals.add(signal);
+      }
+      for (const {f,signals} of byMatch.values()) {
+        const score=Math.round(50+50*f.value);
+        const label=f.label.split(' · ')[0].replace(/ [+-]?[0-9,].*$/,'');
+        const leaf={name:label+' '+signed(f.value),factor:f,type:f.type,level:node.level+1,children:[],
+          score,rating:ratingFor(score),signals:[...signals],size:1};
+        node.children.push(leaf);
+        visible.push(leaf);
+      }
+    }
+    node.size=1+node.children.reduce((n,c)=>n+c.size,0);
+  }
+  visit(root);
+  return visible;
 }
 
 function inspectNode(node, button, item) {
   document.querySelector('#tree [aria-pressed=true]')?.setAttribute('aria-pressed', 'false');
   button.setAttribute('aria-pressed', 'true');
   const info = byId('info');
-  const pages = node.signals.filter(signal => signal.text).length;
-  const captured = node.signals.filter(signal => !signal.info).length;
-  info.replaceChildren(element('strong', node.name), element('span',
-    [node.type, 'Depth ' + node.level, node.rating].filter(Boolean).join(' · ')),
-    element('p', pages
-      ? pages + (pages === 1 ? ' page of extracted text' : ' pages of extracted text')
-      : captured + (captured === 1 ? ' matched record' : ' matched records') + ' in this branch'));
-  if (node.url) {
-    const link = element('a', node.url);
-    link.href = node.url;
-    link.target = '_blank';
-    link.rel = 'noopener noreferrer';
-    info.append(link);
-  }
-  if (node.context) info.append(element('p',node.context));
-  if (node.refs || node.type==='Cross-source matches') info.append(element('p','Shared mentions show where sources overlap. Only current scored evidence affects the company rating.'));
-  if (node.type === 'Custom Link') inspectLink(node, item);
+  info.replaceChildren(element('strong',node.name),element('span',node.type+' · '+node.rating+' · '+node.score+'/100'));
   showBreakdown(node);
   inspector.hidden = false;
 }
@@ -664,15 +688,15 @@ function renderDetail(item) {
   const nodes = buildTree(item);
   const depthValue = item.depth ?? 2;
   byId('scoreMode').textContent = item.liveResults?.length ?
-    (item.cached ? 'Cached evidence · ' : 'Last sweep · ') + item.liveResults.filter(s=>!s.info).length + ' scored signals · ' + item.liveResults.length + ' readings' :
-    'Run Sweep to find matching evidence';
+    (item.cached ? 'Cached evidence · ' : 'Last sweep · ') + item.liveResults.filter(s=>!s.info).length + ' scored signals · ' + new Set(item.liveResults.filter(e=>!e.info).map(e=>e.link)).size + ' source links' :
+    'Run Sweep to find scored matches';
   const shared = nodes.filter(n=>n.type==='Shared term');
-  const deepest = nodes.reduce((m,n)=>Math.max(m,n.level),0);
-  const searched = item.discovery?.latest ?? [];
+  const deepest = nodes.filter(n=>!n.factor).reduce((m,n)=>Math.max(m,n.level),0);
+  const searched = (item.discovery?.latest ?? []).filter(usableTerm);
   byId('scoreMode').textContent += ' · '+shared.length+' shared terms · '+deepest+' levels';
   if (searched.length) byId('scoreMode').textContent += ' · Searched '+searched.join(', ');
   if (depthValue<4) byId('scoreMode').textContent += ' · Set depth to 4+ to trace terms across sites';
-  renderEvidence(item);
+
   const change = currentChange(item);
   const direction = change > 0 ? 'Up' : change < 0 ? 'Down' : 'Flat';
   byId('detailName').textContent = item.name;
@@ -681,20 +705,14 @@ function renderDetail(item) {
   byId('stats').textContent = sourceCount(item) + ' configured feeds · ' + (nodes.length - 1) + ' connected entities · Depth ' + depthValue;
   byId('score').replaceChildren(element('strong', currentScore(item), ratingFor(currentScore(item))), element('span', ' / 100 '),
     element('span', changeLabel(change) + ' · ' + period.value, direction));
-  drawTree(nodes[0], item);
+  const empty=!Number.isFinite(nodes[0].score);
+  byId('emptyTree').hidden=!empty;
+  tree.hidden=empty;
+  canvas.querySelector('.zoom-tools').hidden=empty;
+  if (!empty) drawTree(nodes[0],item);
+  else { cancelAnimationFrame(animation); scene=null; scenes=null; }
   inspector.hidden = true;
-  const sources = byId('sources');
-  sources.replaceChildren();
-  for (const url of item.links) {
-    const link = element('a', url);
-    if (/^https?:\/\//i.test(url)) link.href = url;
-    link.target = '_blank';
-    link.rel = 'noopener noreferrer';
-    const line = document.createElement('li');
-    line.append(link);
-    sources.append(line);
-  }
-  if (!item.links.length) sources.append(element('li', 'No custom links'));
+  renderSources(item);
   run.disabled = Boolean(activeSweep);
   byId('progress').hidden = activeSweep !== item.id;
   sweepDepth.value = depthValue;
@@ -734,7 +752,7 @@ async function sweep(item) {
   inspector.hidden = true;
   byId('progress').hidden = false;
   let ticker = item.ticker;
-  if (!ticker && equipped(item).some(id=>['sec-live','news-live'].includes(id))) {
+  if (!ticker && tools.some(t=>equipped(item).includes(t.id) && t.urls.some(isFeed))) {
     stage.textContent='Looking up the company…';
     try { ticker=(await (await fetch('/ticker?name='+encodeURIComponent(item.name))).json()).ticker; } catch {}
   }
@@ -765,7 +783,13 @@ async function sweep(item) {
   const current = companies.find(entry => entry.id === item.id);
   let message = 'Company changed. Run the sweep again.';
   if (current === item) {
-    const events = sourceChecks.results.flatMap(result => result.events);
+    const seen=new Set();
+    const events = sourceChecks.results.flatMap(result => result.events).filter(e=>{
+      const key=JSON.stringify([e.link,e.title,e.term,e.toolId]);
+      if(seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
     const failures = sourceChecks.results.reduce((sum, result) => sum + result.failures, 0);
     const pagesFailed = sourceChecks.results.reduce((sum,r)=>sum+(r.pageFailures || 0),0);
     for (const result of sourceChecks.results) {
@@ -775,7 +799,7 @@ async function sweep(item) {
     }
     const offline = sourceChecks.results.length && sourceChecks.results.every(result => result.unavailable);
     const cached = Boolean(offline && item.liveResults?.length);
-    const liveResults = cached ? item.liveResults : events;
+    const liveResults = cached ? item.liveResults : events.filter(e=>!e.info).map(({text,...signal})=>signal);
     const root = buildTree({ ...item, liveResults },false)[0];
     const signals = root.signals;
     const scores = lambdas.map((_, index) => scoreTree(root, signals, index).score);
@@ -895,15 +919,14 @@ function makeCard(box) {
   const node = box.node;
   const group = scene.grouped && box.parent && node.size > 1;
   const label = group ? node.name + ' Cluster (' + node.size + ' nodes)' : node.name;
-  const captured = node.signals.filter(signal => !signal.info);
-  const score = captured.length ? (group ? 'Avg Score: ' : 'Score: ') + node.score : (node.signals.length ? 'Text captured' : 'No data');
+  const score = (group ? 'Avg Score: ' : 'Score: ') + node.score;
   const button = element('button', '', 'node ' + node.rating);
   button.classList.toggle('grouped', Boolean(group));
   button.style.left = box.x + 'px';
   button.style.top = (box.y - scene.height / 2) + 'px';
   button.dataset.level = node.level;
   button.title = node.url || label;
-  if (node.url && !group) button.append(element('small', node.type || 'Link'));
+  if ((node.url || node.factor) && !group) button.append(element('small', node.type || 'Link'));
   button.append(element('span', label, 'node-label'), element('span', score, 'node-score'));
   button.setAttribute('aria-label', [label, node.type, node.rating, score].join(', '));
   if (group) {
@@ -1032,7 +1055,7 @@ canvas.onmousedown = canvas.onauxclick = event => {
   if (event.button === 1) event.preventDefault();
 };
 canvas.onpointerdown = event => {
-  if (drag || event.button > 1 || event.target.closest('.zoom-tools')) return;
+  if (!scene || drag || event.button > 1 || event.target.closest('.zoom-tools')) return;
   if (event.button === 0 && event.target.closest('.node')) return;
   cancelAnimationFrame(animation);
   event.preventDefault();
@@ -1185,6 +1208,9 @@ function storeTools(next) {
 }
 const secFeed = 'https://data.sec.gov/api/xbrl/companyfacts/';
 const newsFeed = 'https://news.google.com/rss/search';
+const isSec=url=>url.replace(/\/$/,'')===secFeed.slice(0,-1);
+const isNews=url=>url.replace(/\/$/,'')===newsFeed;
+const isFeed=url=>isSec(url)||isNews(url);
 
 async function readCustomSites(item, tasks, onEvent, selected) {
   const map = new Map();
@@ -1248,7 +1274,7 @@ async function readCustomSites(item, tasks, onEvent, selected) {
             link: msg.url,
             date: msg.date || '',
             text: msg.text || msg.summary || '',
-            tool:tool.name,toolId:tool.id,term:term || 'No weighted matches',
+            tool:tool.name,toolId:tool.id,factors:factors(hits,metrics),term:term || 'No weighted matches',
             direction,qualitative,quantitative,intensity:.5,credibility:tool.credibility,
             age: ageInDays({ date: msg.date }),
             info: direction == null
@@ -1289,8 +1315,8 @@ async function checkSources(item, onProgress) {
   for (const tool of selected) {
     const urls = [];
     for (const url of tool.urls) {
-      if (!tool.custom && (url === secFeed || url === newsFeed)) specialTotal++;
-      else if (!tool.custom && item.links.includes(url)) continue;
+      if (isFeed(url)) specialTotal++;
+      else if (tool.custom && selected.some(t=>!t.custom && t.urls.includes(url))) continue;
       else urls.push(url);
     }
     if (urls.length) tasks.push({ toolId: tool.id, urls });
@@ -1321,11 +1347,15 @@ async function checkSources(item, onProgress) {
     }
       }, owners);
       for (const [key,entry] of part) {
-        const id = owners[Number(key)].id;
+        const owner = owners[Number(key)];
+        const id = owner.id;
+        const count=entry.events.filter(e=>!e.info).length;
+        entry.checks=[{url:owner.seedUrl,status:count ? count+' scored' : entry.events.length ? 'No weighted matches' : 'Unavailable'}];
         if (!all.has(id)) all.set(id,entry);
         else {
           const combined=all.get(id);
           combined.events.push(...entry.events);
+          combined.checks.push(...entry.checks);
           combined.matches.push(...entry.matches);
           combined.seconds+=entry.seconds;
           combined.failures+=entry.failures;
@@ -1335,7 +1365,7 @@ async function checkSources(item, onProgress) {
     return all;
   })();
   const results = await Promise.all(selected.map(async tool => {
-    const urls=tool.custom ? [] : tool.urls.filter(url=>url===secFeed || url===newsFeed);
+    const urls=tool.urls.filter(isFeed);
     const result=await runTool({...tool,urls},item);
     specialDone+=urls.length;
     report();
@@ -1347,6 +1377,7 @@ async function checkSources(item, onProgress) {
     const extra = extras.get(result.id);
     if (extra) {
       result.events.push(...extra.events);
+      result.checks.push(...extra.checks);
       for (const url of extra.matches) if (!result.matches.includes(url)) result.matches.push(url);
       result.pageFailures = extra.failures;
       result.failures += extra.failures;
@@ -1358,7 +1389,7 @@ async function checkSources(item, onProgress) {
     crawlDone = crawlTotal;
     report();
   }
-  const news = selected.find(t=>!t.custom && t.urls.includes(newsFeed));
+  const news = selected.find(t=>t.urls.some(isNews));
   const headlines = results.flatMap(r=>r.headlines || []);
   const prior = item.discovery?.searched || [];
   const initial = discoveryIndex(item,results.flatMap(r=>r.events),headlines,selected);
@@ -1370,7 +1401,7 @@ async function checkSources(item, onProgress) {
     }
   }
   const searched = [];
-  if (news && item.ticker && (item.depth??2)>2) {
+  if (news && (item.ticker || item.name) && (item.depth??2)>2) {
     const candidates = [...counts.keys()].filter(t=>!prior.includes(t))
       .sort((a,b)=>counts.get(b)-counts.get(a));
     const target = results.find(r=>r.id===news.id);
@@ -1404,31 +1435,26 @@ async function checkSources(item, onProgress) {
       const direction=blend(qualitative,quantitative);
       if(direction==null) continue;
       const term=[...hits,...metrics].map(h=>h.term+' ('+(h.weight??h.value)+')').join(', ');
-      target.events.push({...priorEvent,term,age,direction,qualitative,quantitative,credibility:news.credibility});
+      target.events.push({...priorEvent,factors:factors(hits,metrics),term,age,direction,qualitative,quantitative,credibility:news.credibility});
     }
     target.events=target.events.filter(e=>!e.followup).concat(target.events.filter(e=>e.followup).slice(0,40));
   }
-  for (const r of results) delete r.headlines;
+  for (const r of results) {
+    delete r.headlines;
+    for(const c of r.checks) if(isNews(c.url)) {
+      const count=r.events.filter(e=>e.branch[1]?.type==='Publisher').length;
+      if(count) c.status=count+' scored';
+    }
+  }
+  const customResult=results.find(r=>r.id==='company-links');
+  if(customResult) for(const url of item.links) {
+    if(customResult.checks.some(c=>c.url===url)) continue;
+    const other=results.find(r=>r.checks.some(c=>c.url===url));
+    customResult.checks.push({url,status:other?'Also in '+other.name:'Unavailable'});
+  }
   const discovery = {records:discoveryIndex(item,results.flatMap(r=>r.events),headlines,selected),
     searched:[...prior,...searched].slice(-100),latest:searched};
   return { links: [...item.links], simulated: [], results, discovery };
-}
-
-function inspectLink(node, item) {
-  const info = byId('info');
-  const check = item.sourceChecks;
-  if (!check?.links.includes(node.url)) {
-    info.append(element('p', 'Run a sweep to cross-check this link.'));
-  } else {
-    info.append(element('p', 'Last sweep'));
-    if (check.simulated.length) info.append(element('p', 'Simulated feed checks · ' + check.simulated.join(', ')));
-    for (const result of check.results) {
-      const outcome = result.id==='company-links' ? (result.matches.includes(node.url)?'page read':'page unavailable') : result.unavailable ? 'unavailable' : result.matches.includes(node.url) ? 'domain found' : 'no domain match';
-      info.append(element('p', result.name + ' · ' + outcome));
-    }
-    if (!check.simulated.length && !check.results.length) info.append(element('p', 'No active feeds in the last sweep.'));
-  }
-  inspector.hidden = false;
 }
 
 function presetMetrics() {
@@ -1522,35 +1548,35 @@ function scoreTree(root, events, index) {
 }
 
 function showBreakdown(node) {
-  const info = byId('info');
-  if (!node.signals.length) {
-    info.append(element('p', 'No page text from the last sweep. Add a sweeper link and run Sweep.'));
-    return;
+  const info=byId('info');
+  const mass=s=>s.intensity*s.credibility*Math.exp(-lambdas[scoreIndex()]*s.age)/(1+.5*s.depth);
+  const ranked=[...node.signals].sort((a,b)=>Math.abs(b.direction*mass(b))-Math.abs(a.direction*mass(a)));
+  const largest=ranked.find(s=>node.score===50 || Math.sign(s.direction)===Math.sign(node.score-50)) || ranked[0];
+  const parts=node.factor?[node.factor]:factorsFor(largest);
+  const names=parts.slice().sort((a,b)=>Math.abs(b.value)-Math.abs(a.value)).slice(0,3).map(f=>{
+    const label=f.label.split(' · ')[0];
+    const pair=label.match(/^(.+?) ([+-]?[\d,.]+) → ([+-]?[\d,.]+)$/);
+    if (!pair) return f.label+' ('+signed(f.value)+')';
+    const before=Number(pair[2].replaceAll(',','')), after=Number(pair[3].replaceAll(',',''));
+    const change=after-before;
+    const unit=/margin change/i.test(pair[1])?' points':'%';
+    const amount=unit==='%' && before ? 100*change/Math.abs(before) : change;
+    return (pair[1].replace(/ growth ?%?$/i,'').replace(/ margin change$/i,' margin'))+' '+(change===0?'was flat':(change>0?'rose ':'fell ')+Math.abs(amount).toFixed(2)+unit)+' ('+signed(f.value)+')';
+  }).join(', ');
+  const why=node.score===50?'The weighted signals are neutral or balance out.':
+    (node.score>50?'Positive':'Negative')+' signals '+(node.rating==='Mixed'?'have a slight edge.':'dominate the weighted score.');
+  const reason = node.factor ? largest.tool+' assigned '+signed(node.factor.value)+' to this '+node.factor.type.toLowerCase()+'.' : why;
+  info.append(element('p',reason+' '+(node.factor ? names : 'Main driver · '+largest.tool+' · '+(names||largest.term))));
+  if (node.type==='Shared term') info.append(element('p','The rating comes from matching sources. The shared term connects them.'));
+  if (!node.factor) info.append(element('p','Words '+(node.qualitative==null?'—':signed(node.qualitative))+' · Stats '+(node.quantitative==null?'—':signed(node.quantitative))+' · '+ranked.length+' scored '+(ranked.length===1?'signal':'signals')));
+  info.append(evidenceLink(largest));
+  const details=element('details','');
+  details.append(element('summary','Score calculation & sources'));
+  for (const s of ranked) {
+    details.append(evidenceLink(s),element('p',s.tool+' · '+s.term+' · Direction '+signed(s.direction)+' · Intensity '+s.intensity+' · Credibility '+s.credibility+' · Depth '+s.depth+' · Age '+s.age.toFixed(1)+' days · Time weight '+Math.exp(-lambdas[scoreIndex()]*s.age).toPrecision(3)));
   }
-  const format = value => value == null ? 'No match' : (value > 0 ? '+' : '') + value.toFixed(3);
-  const captured = node.signals.filter(signal => !signal.info);
-  info.scrollTop = 0;
-  if (captured.length) {
-    info.append(element('p', 'Qualitative signal · ' + format(node.qualitative) +
-      '   |   Quantitative signal · ' + format(node.quantitative)));
-    info.append(element('p', (period.selectedIndex ? period.value : 'Latest') + ' score · ' + node.score + ' / 100 · ' + captured.length + (captured.length === 1 ? ' scored signal' : ' scored signals')));
-  }
-  for (const signal of node.signals) {
-    if (signal.followup) info.append(element('p','Follow-up search · '+signal.followup));
-    if (signal.site) info.append(element('p',signal.site+' · Indexed mention · '+(signal.date || 'Undated')));
-    info.append(evidenceLink(signal));
-    if (signal.text) {
-      const excerpt = element('p', signal.text);
-      excerpt.className = 'excerpt';
-      info.append(excerpt);
-    }
-    if (signal.info) continue;
-    info.append(element('p', [signal.date,signal.tool,signal.term].filter(Boolean).join(' · ') + ' · Direction ' + format(signal.direction) +
-      ' · Intensity ' + signal.intensity + ' · Source weight ' + signal.credibility +
-      ' · Depth weight ' + (1 / (1 + .5 * signal.depth)).toFixed(3) +
-      ' · Age ' + signal.age.toFixed(2) + ' days · Time weight ' +
-      Math.exp(-lambdas[scoreIndex()] * signal.age).toPrecision(3)));
-  }
+  info.append(details);
+  info.scrollTop=0;
 }
 
 function feedRecords(text) {
@@ -1711,20 +1737,31 @@ function parseSource(text) {
 }
 
 async function runTool(tool, item, query='') {
-  const headlines=[];
+  const headlines=[], checks=[];
   const started = performance.now();
   const events = [], matches = new Set(), seen = new Set();
   const words = tool.words.filter(word => word.enabled);
   let failures = 0;
   for (const url of tool.urls) {
+    const check={url,status:'Unavailable'};
+    checks.push(check);
+    const before=events.length;
     try {
-      const sec = url === 'https://data.sec.gov/api/xbrl/companyfacts/';
-      const news = url === 'https://news.google.com/rss/search';
-      const endpoint = sec || news ? '/feeds/' + (sec ? 'sec' : 'news') + '?ticker=' + encodeURIComponent(item.ticker) : url;
+      const sec=isSec(url), news=isNews(url);
+      if (sec && !item.ticker) {
+        check.status='No unique SEC ticker for '+item.name;
+        check.link='https://www.sec.gov/edgar/search/#/q='+encodeURIComponent(item.name);
+        failures++;
+        continue;
+      }
+      const params=new URLSearchParams({ticker:item.ticker||'',name:item.name});
+      const endpoint='/feeds/'+(sec?'sec':'news')+'?'+params;
+      if(news) check.link=newsFeed+'?q='+encodeURIComponent(item.name);
       const response = await fetch(endpoint+(news && typeof query==='string' && query ? '&term='+encodeURIComponent(query) : ''), {credentials:'omit', referrerPolicy:'no-referrer',signal:AbortSignal.timeout(sec || news ? 20000 : 4500)});
       if (!response.ok) throw Error('Unavailable');
       for (const record of parseSource(await response.text())) {
         const data = record.data ?? {};
+        if(sec && data.source) check.link=data.source;
         const title = String(data.title || record.text).slice(0,350);
         const normalized = normalizeText(title);
         if (news && typeof query==='string' && query && !normalized.includes(normalizeText(query))) continue;
@@ -1741,19 +1778,20 @@ async function runTool(tool, item, query='') {
         if (direction == null || seen.has(normalized)) continue;
         seen.add(normalized);
         const branch = [
-          {name:sec ? 'SEC financials' : news ? 'Company news' : new URL(url).hostname,type:'Source'},
+          tool.custom ? {name:new URL(url).hostname,type:'Custom Link',url} : {name:tool.name,type:'Source'},
           {name:String(data.label || data.publisher || metrics[0]?.term || hits[0].term).slice(0,60),type:sec ? 'Metric' : 'Publisher'},
           {name:sec ? data.form + ' · ' + data.date : title,type:sec ? 'Filing' : 'Headline'}];
         const inferred = /\b(severe|major|critical|shutdown|emergency)\b/i.test(title) ? .9 : /\b(minor|limited|rumor)\b/i.test(title) ? .2 : .5;
         const intensity = Number.isFinite(record.intensity) ? Math.max(0, Math.min(1, record.intensity)) : inferred;
         events.push({branch,path:JSON.stringify(branch.slice(0,item.depth ?? 2)),title,link:String(data.link || data.url || url),
           date:Number.isFinite(Date.parse(record.date)) ? new Date(record.date).toISOString().slice(0,10) : '',
-          tool:tool.name,toolId:tool.id,term:[...hits,...metrics].map(hit=>hit.term+' ('+(hit.weight ?? hit.value)+')').join(', '),
+          tool:tool.name,toolId:tool.id,factors:factors(hits,metrics),term:[...hits,...metrics].map(hit=>hit.term+' ('+(hit.weight ?? hit.value)+')').join(', '),
           direction,intensity,qualitative,quantitative,credibility:tool.credibility,age:ageInDays(record)});
       }
+      check.status=events.length>before ? (events.length-before)+' scored' : 'No weighted matches';
     } catch { failures++; }
   }
-  return {id:tool.id,name:tool.name,headlines,matches:[...matches],unavailable:failures===tool.urls.length,
+  return {id:tool.id,name:tool.name,checks,headlines,matches:[...matches],unavailable:failures===tool.urls.length,
     seconds:(performance.now()-started)/1000,failures,events};
 }
 

@@ -141,7 +141,6 @@
       </div>
     </div>
     <p id="depthWarning" role="alert" hidden>Depth follows links on the same site and reads at most 16 pages per batch. Higher depth takes longer.</p>
-    <section class="panel financials" id="financials" hidden></section>
     <div id="progress" hidden><progress max="100" value="0"></progress><p role="status" id="stage"></p></div>
     <section class="panel tree-panel">
       <div class="panel-heading">
@@ -150,7 +149,7 @@
       </div>
 
       <div class="canvas">
-        <div id="tree"></div>
+        <p id="emptyTree" hidden>No scored matches. Check the sources below or run a sweep.</p><div id="tree"></div>
         <div class="zoom-tools" role="group" aria-label="Tree view">
           <button id="minus" aria-label="Zoom out">−</button>
           <output id="zoomValue"></output>
@@ -161,7 +160,7 @@
       </div>
       <div id="inspector" hidden><div id="info"></div><button class="quiet" id="dismiss" aria-label="Close inspector">✕</button></div>
     </section>
-    <details><summary>Saved links</summary><ul id="sources"></ul></details>
+    <details><summary id="sourceSummary">Sweep sources</summary><ul id="sources"></ul></details>
   </section>
 </main>
 </body>
