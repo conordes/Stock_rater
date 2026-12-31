@@ -425,6 +425,9 @@ const stage = byId('stage');
 const bar = document.querySelector('progress');
 const inspector = byId('inspector');
 let activeSweep = null;
+let sweepController;
+const stopSweep=byId('stopSweep');
+stopSweep.onclick=()=>sweepController?.abort();
 
 function sourceCount(item) {
   return item.links.length + tools.filter(tool => equipped(item).includes(tool.id)).reduce((n, tool) => n + tool.urls.length, 0);
@@ -694,7 +697,7 @@ function renderDetail(item) {
   const deepest = nodes.filter(n=>!n.factor).reduce((m,n)=>Math.max(m,n.level),0);
   const searched = (item.discovery?.latest ?? []).filter(usableTerm);
   byId('scoreMode').textContent += ' · '+shared.length+' shared terms · '+deepest+' levels';
-  if (searched.length) byId('scoreMode').textContent += ' · Searched '+searched.join(', ');
+  if (searched.length) byId('scoreMode').textContent += ' · Searched '+searched.slice(0,4).join(', ')+(searched.length>4?' +'+(searched.length-4)+' more':'');
   if (depthValue<4) byId('scoreMode').textContent += ' · Set depth to 4+ to trace terms across sites';
 
   const change = currentChange(item);
@@ -747,6 +750,9 @@ async function fetchQuote(item) {
 async function sweep(item) {
   if (activeSweep) return;
   activeSweep = item.id;
+  sweepController = new AbortController();
+  const signal = sweepController.signal;
+  stopSweep.hidden=false;
   sweepDepth.disabled = true;
   run.disabled = true;
   inspector.hidden = true;
@@ -759,30 +765,23 @@ async function sweep(item) {
   const target = {...item,ticker};
   const quote = fetchQuote(target);
   let progressText = '';
-  const checks = checkSources(target, update => { progressText=update.stage; if(bar.value>=99) stage.textContent=progressText; });
+  const checks = checkSources(target, update => {
+    progressText=update.stage;
+    stage.textContent=progressText;
+  },signal).catch(()=>null);
   byId('detailKit').querySelectorAll('select, button').forEach(control => control.disabled = true);
-  const steps = [
-    'Fetching current stock price & market quote...',
-    'Reading equipped feeds and dated headlines...',
-    'Matching filing metrics and enabled words...',
-    'Mapping connections & building tree to depth ' + (item.depth ?? 2) + '...',
-    'Scoring nodes & updating Stock Rater Score...'
-  ];
-  bar.value = 0;
-  for (const message of steps) {
-    stage.textContent = message;
-    for (let tick = 0; tick < 20; tick++) {
-      await new Promise(resolve => setTimeout(resolve, 50));
-      bar.value++;
-    }
-  }
-  if(progressText) stage.textContent=progressText;
+  bar.value=0;
+  bar.removeAttribute('value');
+  stage.textContent=progressText || 'Checking sources…';
   const [result, sourceChecks] = await Promise.all([quote, checks]);
-  const discovery = sourceChecks.discovery;
-  delete sourceChecks.discovery;
+  bar.value=signal.aborted || !sourceChecks ? 0 : 100;
+  stopSweep.hidden=true;
+  const discovery = sourceChecks?.discovery;
+  if(sourceChecks) delete sourceChecks.discovery;
   const current = companies.find(entry => entry.id === item.id);
   let message = 'Company changed. Run the sweep again.';
-  if (current === item) {
+  if(signal.aborted || !sourceChecks) message = signal.aborted ? 'Sweep stopped. Previous results kept.' : 'Sweep failed. Previous results kept.';
+  else if (current === item) {
     const seen=new Set();
     const events = sourceChecks.results.flatMap(result => result.events).filter(e=>{
       const key=JSON.stringify([e.link,e.title,e.term,e.toolId]);
@@ -810,7 +809,7 @@ async function sweep(item) {
       previousSweepAt: item.lastSweepAt ?? null, previousScores: previous ?? null, cached
     };
     message = persist(companies.map(entry => entry === item ? updated : entry))
-      ? 'Complete · ' + (result.quoted ? 'Market quote' : 'Quote unavailable') +
+      ? 'Complete · '+sourceChecks.pages+' pages read · '+sourceChecks.searches+' follow-up searches · ' + (result.quoted ? 'Market quote' : 'Quote unavailable') +
         (cached ? ' · Retained prior evidence' : ' · ' + events.filter(e=>!e.info).length + ' scored signals · ' + events.filter(e=>e.info).length + ' unscored pages') +
         (failures>pagesFailed ? ' · Unavailable feeds: ' + (failures-pagesFailed) : '') + (pagesFailed ? ' · Failed page requests: '+pagesFailed : '') + (!sourceChecks.results.length ? ' · No sweepers equipped' : '')
       : 'Could not save the sweep. Check browser storage.';
@@ -1134,9 +1133,10 @@ function badge(tool) {
 function estimate(ids, count, level) {
   const selected = tools.filter(tool => ids.includes(tool.id));
   const total = selected.reduce((sum, tool) => sum + seconds(tool), 0);
-  const time = 5 + (total + count * 2) * level;
+  const plan = sweepBudget(level,selected,count);
+  const time = 5 + total + count * 2 + 2 * (plan.pages + plan.news);
   return 'Est. ' + duration(time) + ' · ' + selected.length + ' sweeper' + (selected.length === 1 ? '' : 's') +
-    ', ' + count + ' custom link' + (count === 1 ? '' : 's') + ', Depth ' + level;
+    ', ' + count + ' custom link' + (count === 1 ? '' : 's') + ', Depth ' + level + ' · Up to '+plan.pages+' linked pages + '+plan.news+' news searches';
 }
 function renderKit(container, ids, change) {
   container.replaceChildren();
@@ -1212,7 +1212,7 @@ const isSec=url=>url.replace(/\/$/,'')===secFeed.slice(0,-1);
 const isNews=url=>url.replace(/\/$/,'')===newsFeed;
 const isFeed=url=>isSec(url)||isNews(url);
 
-async function readCustomSites(item, tasks, onEvent, selected) {
+async function readCustomSites(item, tasks, onEvent, selected, signal) {
   const map = new Map();
   if (!tasks.length) return map;
 
@@ -1225,7 +1225,7 @@ async function readCustomSites(item, tasks, onEvent, selected) {
     const response = await fetch('/crawl', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ depth: item.depth ?? 2, tasks })
+      signal, body: JSON.stringify({ depth: item.depth ?? 2, tasks, visited:item.discovery?.visited || [] })
     });
     if (!response.ok || !response.body) {
       throw new Error('Crawl server returned ' + response.status);
@@ -1293,7 +1293,14 @@ async function readCustomSites(item, tasks, onEvent, selected) {
   return map;
 }
 
-async function checkSources(item, onProgress) {
+function sweepBudget(level,selected,links) {
+  const extra=Math.max(0, Math.min(100, Math.trunc(level||2))-1);
+  const urls=selected.flatMap(t=>t.urls);
+  return {pages:links || urls.some(u=>!isFeed(u)) ? 4*extra : 0, news:urls.some(isNews) ? extra : 0};
+}
+async function checkSources(item, onProgress, signal) {
+  signal?.throwIfAborted();
+  let pages=0, visited=item.discovery?.visited || [];
   const selected = tools.filter(tool => equipped(item).includes(tool.id));
   if (item.links.length) {
     const merge = (key,preferred) => {
@@ -1332,11 +1339,15 @@ async function checkSources(item, onProgress) {
   const crawl = (async () => {
     const all = new Map();
     const seeds = tasks.flatMap(t=>t.urls.map(url=>({toolId:t.toolId,urls:[url]})));
-    for (let i=0; i<seeds.length; i+=16) {
-      const batch = seeds.slice(i,i+16).map((t,j)=>({...t,toolId:String(j)}));
-      const owners = batch.map((t,j)=>({...selected.find(tool=>tool.id===seeds[i+j].toolId),seedUrl:t.urls[0],batchId:t.toolId}));
+    if (seeds.length) {
+      const batch = seeds.map((t,j)=>({...t,toolId:String(j)}));
+      const owners = batch.map((t,j)=>({...selected.find(tool=>tool.id===seeds[j].toolId),seedUrl:t.urls[0],batchId:t.toolId}));
       const part = await readCustomSites(item, batch, message => {
-    if (message.type === 'progress') {
+    if (message.type === 'done') {
+      pages=message.pages;
+      const recent=new Set(message.visited||[]);
+      visited=[...visited.filter(key=>!recent.has(key)),...recent].slice(-4000);
+    } else if (message.type === 'progress') {
       crawlDone = message.done ?? crawlDone;
       crawlTotal = Math.max(message.total || 0, crawlTotal);
       stage = message.stage || stage;
@@ -1345,7 +1356,7 @@ async function checkSources(item, onProgress) {
       stage = message.message;
       report();
     }
-      }, owners);
+      }, owners, signal);
       for (const [key,entry] of part) {
         const owner = owners[Number(key)];
         const id = owner.id;
@@ -1366,12 +1377,13 @@ async function checkSources(item, onProgress) {
   })();
   const results = await Promise.all(selected.map(async tool => {
     const urls=tool.urls.filter(isFeed);
-    const result=await runTool({...tool,urls},item);
+    const result=await runTool({...tool,urls},item,'',signal);
     specialDone+=urls.length;
     report();
     return result;
   }));
   const extras = await crawl;
+  signal?.throwIfAborted();
   for (const result of results) {
     const tool = selected.find(entry => entry.id === result.id);
     const extra = extras.get(result.id);
@@ -1401,28 +1413,43 @@ async function checkSources(item, onProgress) {
     }
   }
   const searched = [];
-  if (news && (item.ticker || item.name) && (item.depth??2)>2) {
-    const candidates = [...counts.keys()].filter(t=>!prior.includes(t))
-      .sort((a,b)=>counts.get(b)-counts.get(a));
+  const attempted = new Set();
+  const budget=sweepBudget(item.depth,selected,item.links.length);
+  if (news && (item.ticker || item.name) && budget.news) {
     const target = results.find(r=>r.id===news.id);
     const titles = new Set(target.events.map(e=>normalizeText(e.title)));
-    for (const term of candidates.slice(0,2)) {
-      onProgress?.({stage:'Checking other publishers for “'+term+'”…'});
-      const extra = await runTool({...news,urls:[newsFeed]},item,term);
+    const urls = new Set(target.events.map(e=>e.link));
+    const previous = new Set(prior);
+    while (attempted.size<budget.news) {
+      signal?.throwIfAborted();
+      const term=[...counts.keys()].filter(t=>!previous.has(t) && !attempted.has(t) && /^[\p{L}\p{N} -]{2,55}$/u.test(t))
+        .sort((a,b)=>counts.get(b)-counts.get(a))[0];
+      if (!term) break;
+      attempted.add(term);
+      onProgress?.({stage:'News search '+attempted.size+' of up to '+budget.news+' · '+term});
+      const extra = await runTool({...news,urls:[newsFeed]},item,term,signal);
+      signal?.throwIfAborted();
       target.seconds+=extra.seconds;
       target.failures+=extra.failures;
       if (extra.unavailable) continue;
       searched.push(term);
+      for (const article of extra.headlines) {
+        for(const word of discoverTerms(item,article.title).filter(usableTerm)){
+          const key=word.toLowerCase();
+          counts.set(key,(counts.get(key)||0)+1);
+        }
+      }
       headlines.unshift(...extra.headlines.slice(0,15));
       for (const e of extra.events) {
         const key = normalizeText(e.title);
-        if (titles.has(key)) continue;
+        if (titles.has(key) || urls.has(e.link)) continue;
+        urls.add(e.link);
         titles.add(key);
         target.events.push({...e,followup:term});
       }
     }
   }
-  if (news && item.depth>2) {
+  if (news && budget.news) {
     const target=results.find(r=>r.id===news.id);
     const titles=new Set(target.events.map(e=>normalizeText(e.title)));
     for (const priorEvent of item.liveResults || []) {
@@ -1453,8 +1480,8 @@ async function checkSources(item, onProgress) {
     customResult.checks.push({url,status:other?'Also in '+other.name:'Unavailable'});
   }
   const discovery = {records:discoveryIndex(item,results.flatMap(r=>r.events),headlines,selected),
-    searched:[...prior,...searched].slice(-100),latest:searched};
-  return { links: [...item.links], simulated: [], results, discovery };
+    visited,searched:[...prior,...searched].slice(-2000),latest:searched};
+  return { links: [...item.links], simulated: [], results, discovery, pages, searches:attempted.size };
 }
 
 function presetMetrics() {
@@ -1736,7 +1763,7 @@ function parseSource(text) {
   });
 }
 
-async function runTool(tool, item, query='') {
+async function runTool(tool, item, query='', signal) {
   const headlines=[], checks=[];
   const started = performance.now();
   const events = [], matches = new Set(), seen = new Set();
@@ -1757,7 +1784,7 @@ async function runTool(tool, item, query='') {
       const params=new URLSearchParams({ticker:item.ticker||'',name:item.name});
       const endpoint='/feeds/'+(sec?'sec':'news')+'?'+params;
       if(news) check.link=newsFeed+'?q='+encodeURIComponent(item.name);
-      const response = await fetch(endpoint+(news && typeof query==='string' && query ? '&term='+encodeURIComponent(query) : ''), {credentials:'omit', referrerPolicy:'no-referrer',signal:AbortSignal.timeout(sec || news ? 20000 : 4500)});
+      const response = await fetch(endpoint+(news && typeof query==='string' && query ? '&term='+encodeURIComponent(query) : ''), {credentials:'omit', referrerPolicy:'no-referrer',signal:AbortSignal.any([AbortSignal.timeout(20000),...(signal?[signal]:[])])});
       if (!response.ok) throw Error('Unavailable');
       for (const record of parseSource(await response.text())) {
         const data = record.data ?? {};

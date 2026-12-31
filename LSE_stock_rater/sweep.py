@@ -4,6 +4,7 @@ The local server starts this script. It fetches each http(s) link, follows a
 limited number of same-site links, and extracts readable text for the tree.
 """
 
+import hashlib
 import ipaddress
 import json
 import re
@@ -16,10 +17,8 @@ from html.parser import HTMLParser
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
 from xml.etree import ElementTree
 
-MAX_PAGES = 16
 MAX_BYTES = 1_000_000
 MAX_ITEMS = 15
-LINK_BUDGET = 12
 SKIP_TAGS = {'script', 'style', 'svg', 'template'}
 SKIP_EXT = ('.jpg', '.jpeg', '.png', '.gif', '.webp', '.svg', '.pdf', '.zip',
             '.mp4', '.mp3', '.css', '.js', '.ico', '.woff', '.woff2')
@@ -156,8 +155,11 @@ def clean_url(url, resolve=True):
         raise ValueError('That link has no site name')
     if resolve:
         assert_public(parts.hostname)
-    query = [(k, v) for k, v in parse_qsl(parts.query) if k.lower() not in TRACKING_PARAMS]
-    return parts._replace(query=urlencode(sorted(query)), fragment='').geturl()
+    query = [(k, v) for k, v in parse_qsl(parts.query) if k.lower() not in TRACKING_PARAMS and not k.lower().startswith('utm_')]
+    authority = parts.netloc.lower()
+    if (parts.scheme, parts.port) in {('https', 443), ('http', 80)}:
+        authority = authority.rsplit(':', 1)[0]
+    return parts._replace(netloc=authority, path=parts.path or '/', query=urlencode(sorted(query)), fragment='').geturl()
 
 
 class Guard(urllib.request.HTTPRedirectHandler):
@@ -241,20 +243,20 @@ def parse_html(text, url):
     if not date and parser.dates:
         date = parser.dates[0]
     links = []
+    unique = set()
     for href in parser.hrefs:
         if href.startswith(('#', 'mailto:', 'javascript:', 'data:')):
             continue
         try:
-            absolute = clean_url(urljoin(url, href))
+            absolute = clean_url(urljoin(url, href), resolve=False)
         except ValueError:
             continue
         path = urlparse(absolute).path.lower()
         if path.endswith(SKIP_EXT) or host_key(absolute) != host_key(url):
             continue
-        if absolute not in links:
+        if absolute not in unique:
+            unique.add(absolute)
             links.append(absolute)
-        if len(links) >= LINK_BUDGET:
-            break
     return {
         'title': title,
         'text': body or summary or title,
@@ -307,7 +309,7 @@ def parse_feed(text, url):
             })
         if len(items) >= MAX_ITEMS:
             break
-    return items, links[:LINK_BUDGET]
+    return items, links
 
 
 def json_text(data):
@@ -406,79 +408,80 @@ def crawl(payload):
         depth = max(1, min(100, int(depth)))
     except (TypeError, ValueError):
         depth = 1
-    queue = []
-    seen = set()
+    # All configured seeds refresh. The rest of the budget grows with depth.
+    history = {key: i for i, key in enumerate(payload.get('visited') or [])}
+    visited = {}
+    def fingerprint(url):
+        return hashlib.sha256(url.encode()).hexdigest()[:24]
+
+    frontier = {}
     for task in payload.get('tasks') or []:
         tool_id = str(task.get('toolId') or '')
         for raw in task.get('urls') or []:
             try:
                 url = clean_url(str(raw))
             except (ValueError, TypeError) as exc:
-                emit({'type': 'error', 'toolId': tool_id, 'url': str(raw), 'seed': True, 'message': str(exc)})
+                emit({'type':'error', 'toolId':tool_id, 'url':str(raw), 'seed':True, 'message':str(exc)})
                 continue
-            key = (tool_id, url)
-            if key in seen:
+            frontier.setdefault(url, {'owners':{}, 'parent':url})['owners'][tool_id] = url
+
+    seen = set()
+    done = failures = 0
+    remaining = 4 * (depth - 1)
+    total = len(frontier) + remaining
+    for hop in range(1, depth + 1):
+        if not frontier or (hop > 1 and not remaining):
+            break
+        following = {}
+        # Prefer unseen links, then the least recently read. Equal priorities keep page order.
+        order = sorted(frontier, key=lambda url: history.get(fingerprint(url), -1)) if hop > 1 else frontier
+        for url in order:
+            if hop > 1 and not remaining:
+                break
+            if url in seen:
                 continue
-            seen.add(key)
-            queue.append({
-                'url': url, 'toolId': tool_id, 'hop': 1, 'seed': True,
-                'origin': url, 'parent': url
-            })
-    done = 0
-    failures = 0
-    while queue and done + failures < MAX_PAGES:
-        job = queue.pop(0)
-        planned = min(MAX_PAGES, max(done + failures + len(queue) + 1, 1))
-        emit({
-            'type': 'progress',
-            'done': done + failures,
-            'total': planned,
-            'stage': 'Reading ' + str(done + failures + 1) + ' of ' + str(planned) + ' · ' + clip(job['url'])
-        })
-        started = time.perf_counter()
-        try:
-            fetched = fetch(job['url'])
-            pages, links = records_from(fetched, job)
-            elapsed = round(time.perf_counter() - started, 3)
-            for index, page in enumerate(pages):
-                emit({
-                    'type': 'page',
-                    'toolId': job['toolId'],
-                    'origin': job['origin'],
-                    'seconds': elapsed if index == 0 else 0,
-                    **page
-                })
-            done += 1
-            if job['hop'] < depth:
-                for link in links:
-                    if done + failures + len(queue) >= MAX_PAGES:
-                        break
-                    key = (job['toolId'], link)
-                    if key in seen or host_key(link) != host_key(job['origin']):
-                        continue
-                    seen.add(key)
-                    queue.append({
-                        'url': link, 'toolId': job['toolId'], 'hop': job['hop'] + 1,
-                        'seed': False, 'origin': job['origin'], 'parent': fetched['url']
-                    })
-        except Exception as exc:
-            failures += 1
-            emit({
-                'type': 'error',
-                'toolId': job['toolId'],
-                'url': job['url'],
-                'seed': job['seed'],
-                'seconds': round(time.perf_counter() - started, 3),
-                'message': clip(job['url']) + ' · ' + short_error(exc)
-            })
-    stage = 'Read ' + str(done) + ' page' + ('' if done == 1 else 's')
-    if failures:
-        stage += ' · ' + str(failures) + ' link' + ('' if failures == 1 else 's') + ' failed'
-    if queue:
-        stage += ' · stopped after ' + str(MAX_PAGES) + ' pages'
-    finished = done + failures
-    emit({'type': 'progress', 'done': finished, 'total': max(finished, 1), 'stage': stage})
-    emit({'type': 'done', 'pages': done, 'failures': failures, 'stage': stage})
+            seen.add(url)
+            if hop > 1:
+                remaining -= 1
+            job = frontier[url]
+            job.update(url=url, hop=hop, seed=hop == 1)
+            emit({'type':'progress', 'done':done+failures, 'total':total,
+                  'stage':f'Level {hop}/{depth} · Page {done+failures+1} of up to {total} · {clip(url)}'})
+            started = time.perf_counter()
+            try:
+                assert_public(urlparse(url).hostname)
+                fetched = fetch(url)
+                final = fetched['url']
+                visited[fingerprint(url)] = None
+                visited[fingerprint(final)] = None
+                if final != url and final in seen:
+                    continue
+                seen.add(final)
+                if final in frontier:
+                    job['owners'].update(frontier[final]['owners'])
+                pages, links = records_from(fetched, job)
+                elapsed = round(time.perf_counter() - started, 3)
+                for tool_id, origin in job['owners'].items():
+                    for index, page in enumerate(pages):
+                        emit({'type':'page','toolId':tool_id,'origin':origin,
+                              'seconds':elapsed if index == 0 else 0, **page})
+                done += 1
+                if hop < depth and remaining:
+                    for link in links:
+                        if link in seen or link in frontier:
+                            continue
+                        for tool_id, origin in job['owners'].items():
+                            if host_key(link) == host_key(origin):
+                                following.setdefault(link, {'owners':{},'parent':final})['owners'][tool_id] = origin
+            except Exception as exc:
+                failures += 1
+                for tool_id in job['owners']:
+                    emit({'type':'error','toolId':tool_id,'url':url,'seed':hop==1,
+                          'seconds':round(time.perf_counter()-started,3),'message':clip(url)+' · '+short_error(exc)})
+        frontier = following
+    stage = f'Read {done} pages · {failures} failed'
+    emit({'type':'progress','done':done+failures,'total':max(done+failures,1),'stage':stage})
+    emit({'type':'done','pages':done,'visited':list(visited),'failures':failures,'stage':stage})
 
 
 def self_test():

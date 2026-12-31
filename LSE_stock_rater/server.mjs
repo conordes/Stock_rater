@@ -46,10 +46,11 @@ function crawlPages(request, response) {
     }
     const tasks = Array.isArray(payload.tasks) ? payload.tasks : [];
     const seeds = tasks.reduce((sum, task) => sum + (Array.isArray(task.urls) ? task.urls.length : 0), 0);
-    if (!seeds || seeds > 20) {
-      response.writeHead(400).end(seeds ? 'Too many links in one sweep' : 'Add a link first');
+    if (!seeds) {
+      response.writeHead(400).end('Add a link first');
       return;
     }
+    if (response.destroyed) return;
     const child = spawn('python', ['-u', sweepScript], {
       windowsHide: true,
       env: { ...process.env, PYTHONIOENCODING: 'utf-8' }
@@ -57,6 +58,9 @@ function crawlPages(request, response) {
     child.stdin.on('error', () => {});
     let stderr = '';
     let finished = false;
+    response.once('close', () => {
+      if (!finished && child.exitCode === null) child.kill();
+    });
     const headers = { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-store' };
     const end = extra => {
       if (finished) return;

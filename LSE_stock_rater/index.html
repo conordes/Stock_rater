@@ -140,8 +140,8 @@
         <button class="primary" id="run">Sweep</button>
       </div>
     </div>
-    <p id="depthWarning" role="alert" hidden>Depth follows links on the same site and reads at most 16 pages per batch. Higher depth takes longer.</p>
-    <div id="progress" hidden><progress max="100" value="0"></progress><p role="status" id="stage"></p></div>
+    <p id="depthWarning" role="alert" hidden>Higher depths can take several minutes. Each extra level allows four more linked pages and one additional news search.</p>
+    <div id="progress" hidden><button type="button" id="stopSweep" hidden>Stop sweep</button><progress max="100" value="0"></progress><p role="status" id="stage"></p></div>
     <section class="panel tree-panel">
       <div class="panel-heading">
         <div><h3>Connection Tree</h3><small id="scoreMode">Sample connections · Weighted signals</small></div>
