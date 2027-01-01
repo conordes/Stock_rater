@@ -24,10 +24,10 @@ const sample = {
   tags: ['Semiconductors']
 };
 const samples = [
-  { ...sample, ticker: 'ASML', price: 742.10, countries: ['Netherlands','Taiwan','United States'], score: 84, changes: [4.2,-1.3,6.5,0,12.8] },
-  { id: 'apple-sample', name: 'Apple', ticker: 'AAPL', price: 213.49, countries: ['United States','China','India'], tags: ['Technology'], links: ['https://investor.apple.com/'], score: 78, changes: [-3.1,2.6,0,5.4,8.9] },
-  { id: 'shell-sample', name: 'Shell', ticker: 'SHEL', price: 68.34, countries: ['United Kingdom','Netherlands'], tags: ['Energy'], links: ['https://www.shell.com/investors.html'], score: 66, changes: [0,-2.4,3.7,-4.2,6.1] },
-  { id: 'nike-sample', name: 'Nike', ticker: 'NKE', price: 76.82, countries: ['United States','Vietnam','China'], tags: ['Apparel'], links: ['https://investors.nike.com/'], score: 59, changes: [1.7,0,-4.3,2.2,-7.6] }
+  { ...sample, ticker: 'ASML', countries: ['Netherlands','Taiwan','United States'], score: 84, changes: [4.2,-1.3,6.5,0,12.8] },
+  { id: 'apple-sample', name: 'Apple', ticker: 'AAPL', countries: ['United States','China','India'], tags: ['Technology'], links: ['https://investor.apple.com/'], score: 78, changes: [-3.1,2.6,0,5.4,8.9] },
+  { id: 'shell-sample', name: 'Shell', ticker: 'SHEL', countries: ['United Kingdom','Netherlands'], tags: ['Energy'], links: ['https://www.shell.com/investors.html'], score: 66, changes: [0,-2.4,3.7,-4.2,6.1] },
+  { id: 'nike-sample', name: 'Nike', ticker: 'NKE', countries: ['United States','Vietnam','China'], tags: ['Apparel'], links: ['https://investors.nike.com/'], score: 59, changes: [1.7,0,-4.3,2.2,-7.6] }
 ];
 let companies = [];
 let writable = false;
@@ -231,7 +231,8 @@ form.addEventListener('submit', event => {
   const saved = companies.find(item=>item.id===id);
   const company = {
     ...saved,
-    ticker: saved?.ticker || samples.find(c=>c.name.toLowerCase()===name.toLowerCase())?.ticker || '',
+    ...(saved && saved.name.toLowerCase() !== name.toLowerCase() ? {price:null, quoted:false} : {}),
+    ticker: (saved?.name.toLowerCase() === name.toLowerCase() && saved.ticker) || samples.find(c=>c.name.toLowerCase()===name.toLowerCase())?.ticker || '',
     equipped: saved?.equipped ?? defaultFeeds(),
     id, name, notes: notes.value, links: [...links], tags: [...tags],
     depth: saved?.depth ?? 2
@@ -249,6 +250,13 @@ form.addEventListener('submit', event => {
 renderSaved();
 
 const period = byId('period');
+const treePeriod = byId('treePeriod');
+treePeriod.append(...Array.from(period.children, option => option.cloneNode(true)));
+treePeriod.onchange = () => {
+  period.selectedIndex = treePeriod.selectedIndex;
+  const item = companies.find(c => location.hash === '#company/' + encodeURIComponent(c.id));
+  if (item) renderDetail(item);
+};
 const daily = byId('daily');
 const dailyKey = key + '.dailyDemo';
 function displayDaily(enabled) {
@@ -306,7 +314,10 @@ function showPage() {
   const tableOpen = location.hash === '#table';
   const current = companies.find(item => location.hash === '#company/' + encodeURIComponent(item.id));
   byId('detail').hidden = !current;
-  if (current) renderDetail(current);
+  if (current) {
+    renderDetail(current);
+    if (activeSweep !== current.id) refreshQuote(current);
+  }
   byId('maker').hidden = home || guide || workshop || builderOpen || tableOpen || Boolean(current);
   byId('table').hidden = !tableOpen;
   for (const link of document.querySelectorAll('nav a')) {
@@ -389,6 +400,7 @@ function passesFilters(item) {
 }
 
 function renderTable() {
+  scoreTime = Date.now();
   const preview = period.selectedIndex > 0;
   byId('comparisonNote').textContent = (preview
     ? period.value + ' previews score weighting only. Choose Since last sweep for changes.'
@@ -421,7 +433,8 @@ function renderTable() {
       element('small', count + (count === 1 ? ' source' : ' sources') + ' · Depth ' + (item.depth ?? 2)));
     const score = row.insertCell();
 
-    score.append(element('strong', currentScore(item), ratingFor(currentScore(item))), element('span', ' / 100'),
+    const value = currentScore(item);
+    score.append(element('strong', value, ratingFor(value)), element('span', ' / 100'),
       element('small', changeLabel(delta), trend));
     row.addEventListener('click', () => { location.hash = 'company/' + encodeURIComponent(item.id); });
     body.append(row);
@@ -453,8 +466,8 @@ function sourceCount(item) {
 }
 
 function quoteLabel(item) {
-  if (item.price == null) return 'Sweep for price';
-  return money.format(item.price) + (item.quoted ? ' · Market' : ' · Mock');
+  return item.quoted === true && Number.isFinite(item.price) && item.price > 0
+    ? money.format(item.price) + ' · Market' : 'NA';
 }
 
 // Keep a bounded, company-specific index. Only public news terms go to search.
@@ -632,6 +645,14 @@ function evidenceLink(signal) {
 }
 
 function renderSources(item) {
+  const signals = (item.liveResults || []).filter(s => !s.info && Number.isFinite(s.direction));
+  byId('evidence').hidden = !signals.length;
+  byId('evidenceSummary').textContent = 'Evidence · ' + signals.length + ' scored signals';
+  byId('signalList').replaceChildren(...signals.sort((a,b) => ageInDays(a)-ageInDays(b)).map(s => {
+    const row = element('li','');
+    row.append(evidenceLink(s), freshnessBadge(s));
+    return row;
+  }));
   const list=byId('sources');
   list.replaceChildren();
   const feeds=[...tools.filter(t=>equipped(item).includes(t.id)),{id:'company-links',name:'Custom links',urls:item.links}];
@@ -707,6 +728,9 @@ byId('dismiss').onclick = () => {
 };
 
 function renderDetail(item) {
+  scoreTime = Date.now();
+  treePeriod.selectedIndex = period.selectedIndex;
+  inspector.hidden = true;
   const nodes = buildTree(item);
   const depthValue = item.depth ?? 2;
   byId('scoreMode').textContent = item.liveResults?.length ?
@@ -725,8 +749,8 @@ function renderDetail(item) {
   byId('monogram').textContent = item.ticker || item.name.slice(0, 2).toUpperCase();
   byId('quote').textContent = quoteLabel(item);
   byId('stats').textContent = sourceCount(item) + ' configured feeds · ' + (nodes.length - 1) + ' connected entities · Depth ' + depthValue;
-  byId('score').replaceChildren(element('strong', currentScore(item), ratingFor(currentScore(item))), element('span', ' / 100 '),
-    element('span', changeLabel(change) + ' · ' + period.value, direction));
+  byId('score').replaceChildren(element('strong', nodes[0].score ?? '—', ratingFor(nodes[0].score)), element('span', ' / 100 '),
+    element('span', changeLabel(change), direction));
   const empty=!Number.isFinite(nodes[0].score);
   byId('emptyTree').hidden=!empty;
   tree.hidden=empty;
@@ -748,6 +772,51 @@ function renderDetail(item) {
   };
 }
 
+function linkedTicker(links) {
+  const symbols = new Set();
+  for (const link of links) {
+    try {
+      const {hostname, pathname} = new URL(link);
+      const host = hostname.replace(/^www\./, '');
+      const pattern = {
+        'finance.yahoo.com': /^\/quote\/([A-Z][A-Z0-9.-]{0,7})(?:\/|$)/i,
+        'nasdaq.com': /^\/market-activity\/stocks\/([A-Z][A-Z0-9.-]{0,7})(?:\/|$)/i,
+        'google.com': /^\/finance\/quote\/([A-Z][A-Z0-9.-]{0,7}):(?:NASDAQ|NYSE)(?:\/|$)/i
+      }[host];
+      const symbol = pattern instanceof RegExp && pathname.match(pattern)?.[1];
+      if (symbol) symbols.add(symbol.toUpperCase());
+    } catch { /* Ignore invalid saved URLs. */ }
+  }
+  return symbols.size === 1 ? [...symbols][0] : '';
+}
+
+async function resolveTicker(item, signal) {
+  if (item.ticker) return item.ticker;
+  const linked = linkedTicker(item.links || []);
+  try {
+    const response = await fetch(API_BASE + '/ticker?name=' + encodeURIComponent(item.name), {
+      signal: AbortSignal.any([requestTimeout(8000), signal])
+    });
+    if (response.ok) return (await response.json()).ticker || linked;
+  } catch { /* A direct stock link can still identify the symbol. */ }
+  return linked;
+}
+
+let quoteRequest;
+async function refreshQuote(item) {
+  quoteRequest?.abort();
+  quoteRequest = new AbortController();
+  const {signal} = quoteRequest;
+  const ticker = await resolveTicker(item, signal);
+  const quote = await fetchQuote({ticker}, signal);
+  if (signal.aborted || activeSweep === item.id || !companies.includes(item)) return;
+  const updated = {...item, ...quote};
+  persist(companies.map(entry => entry === item ? updated : entry));
+  if (location.hash === '#company/' + encodeURIComponent(item.id)) {
+    byId('quote').textContent = quoteLabel(updated);
+  } else if (location.hash === '#table') renderTable();
+}
+
 async function fetchQuote(item, signal) {
   if (item.ticker) {
     try {
@@ -758,16 +827,14 @@ async function fetchQuote(item, signal) {
         const { price } = await response.json();
         if (Number.isFinite(price) && price > 0) return { price, quoted: true };
       }
-    } catch {
-      // Offline or timed out. Use the local price model below.
-    }
+    } catch { /* No verified quote available. */ }
   }
-  const base = item.price || samples.find(seed => seed.ticker === item.ticker)?.price || 125;
-  return { price: base, quoted: false };
+  return { price: null, quoted: false };
 }
 
 async function sweep(item) {
   if (activeSweep) return;
+  quoteRequest?.abort();
   activeSweep = item.id;
   sweepController = new AbortController();
   const signal = sweepController.signal;
@@ -776,11 +843,8 @@ async function sweep(item) {
   run.disabled = true;
   inspector.hidden = true;
   byId('progress').hidden = false;
-  let ticker = item.ticker;
-  if (!ticker && tools.some(t=>equipped(item).includes(t.id) && t.urls.some(isFeed))) {
-    stage.textContent='Looking up the company…';
-    try { ticker=(await (await fetch(API_BASE + '/ticker?name=' + encodeURIComponent(item.name), { signal: AbortSignal.any([requestTimeout(8000), signal]) })).json()).ticker; } catch {}
-  }
+  stage.textContent='Looking up the company…';
+  const ticker = await resolveTicker(item, signal);
   const target = {...item,ticker};
   const quote = fetchQuote(target, signal);
   let progressText = '';
@@ -818,6 +882,7 @@ async function sweep(item) {
     const offline = sourceChecks.results.length && sourceChecks.results.every(result => result.unavailable);
     const cached = Boolean(offline && item.liveResults?.length);
     const liveResults = cached ? item.liveResults : events.filter(e=>!e.info).map(({text,...signal})=>signal);
+    scoreTime = Date.now();
     const root = buildTree({ ...item, liveResults },false)[0];
     const signals = root.signals;
     const scores = lambdas.map((_, index) => scoreTree(root, signals, index).score);
@@ -1291,11 +1356,10 @@ async function readCustomSites(item, tasks, onEvent, selected, signal) {
             path: msg.url,
             title: msg.title || msg.url,
             link: msg.url,
-            date: msg.date || '',
+            ...signalDate(msg.date),
             text: msg.text || msg.summary || '',
             tool:tool.name,toolId:tool.id,factors:factors(hits,metrics),term:term || 'No weighted matches',
             direction,qualitative,quantitative,intensity:.5,credibility:tool.credibility,
-            age: ageInDays({ date: msg.date }),
             info: direction == null
           });
         } else if (msg.type === 'error' && msg.toolId) {
@@ -1473,7 +1537,7 @@ async function checkSources(item, onProgress, signal) {
     const titles=new Set(target.events.map(e=>normalizeText(e.title)));
     for (const priorEvent of item.liveResults || []) {
       if (!priorEvent.followup || priorEvent.toolId!==news.id || titles.has(normalizeText(priorEvent.title))) continue;
-      const age=ageInDays(priorEvent);
+      const age=ageInDays(priorEvent, Date.now());
       if (!priorEvent.date || age>60) continue;
       const hits=headlineHits(priorEvent.title,news.words);
       const metrics=matchMetrics({text:priorEvent.title},news.metrics);
@@ -1526,13 +1590,14 @@ function presetWords() {
 }
 
 const lambdas = [.7, .15, .04, .015, .004];
+let scoreTime = Date.now();
 function ratingFor(score) {
   if (!Number.isFinite(score)) return "Unrated";
   return score >= 65 ? 'Good' : score >= 40 ? 'Mixed' : 'Bad';
 }
 function currentScore(item) {
-  if (!item.scores || !item.liveResults?.some(signal => !signal.info)) return '—';
-  return item.scores[scoreIndex()];
+  if (!item.liveResults?.length) return '—';
+  return buildTree(item, false)[0].score ?? '—';
 }
 function currentChange(item) {
   return period.selectedIndex > 0 ? null : lastSweepChange(item);
@@ -1568,8 +1633,10 @@ function scoreTree(root, events, index) {
     let denominator = 0;
     const totals = { qualitative: 0, quantitative: 0 };
     const weights = { qualitative: 0, quantitative: 0 };
+    // Common scaling cancels in the weighted mean and prevents underflow on old filings.
+    const youngest = scored.reduce((min,s) => Math.min(min,ageInDays(s)), Infinity);
     for (const signal of scored) {
-      const timeWeight = Math.exp(-lambdas[index] * signal.age);
+      const timeWeight = freshness(signal,index,youngest);
       const depthWeight = 1 / (1 + .5 * signal.depth);
       const weight = signal.intensity * signal.credibility * depthWeight * timeWeight;
       numerator += signal.direction * weight;
@@ -1595,7 +1662,8 @@ function scoreTree(root, events, index) {
 
 function showBreakdown(node) {
   const info=byId('info');
-  const mass=s=>s.intensity*s.credibility*Math.exp(-lambdas[scoreIndex()]*s.age)/(1+.5*s.depth);
+  const youngest=node.signals.reduce((min,s)=>Math.min(min,ageInDays(s)),Infinity);
+  const mass=s=>s.intensity*s.credibility*freshness(s,scoreIndex(),youngest)/(1+.5*s.depth);
   const ranked=[...node.signals].sort((a,b)=>Math.abs(b.direction*mass(b))-Math.abs(a.direction*mass(a)));
   const largest=ranked.find(s=>node.score===50 || Math.sign(s.direction)===Math.sign(node.score-50)) || ranked[0];
   const parts=node.factor?[node.factor]:factorsFor(largest);
@@ -1615,11 +1683,11 @@ function showBreakdown(node) {
   info.append(element('p',reason+' '+(node.factor ? names : 'Main driver · '+largest.tool+' · '+(names||largest.term))));
   if (node.type==='Shared term') info.append(element('p','The rating comes from matching sources. The shared term connects them.'));
   if (!node.factor) info.append(element('p','Words '+(node.qualitative==null?'—':signed(node.qualitative))+' · Stats '+(node.quantitative==null?'—':signed(node.quantitative))+' · '+ranked.length+' scored '+(ranked.length===1?'signal':'signals')));
-  info.append(evidenceLink(largest));
+  info.append(evidenceLink(largest),freshnessBadge(largest));
   const details=element('details','');
   details.append(element('summary','Score calculation & sources'));
   for (const s of ranked) {
-    details.append(evidenceLink(s),element('p',s.tool+' · '+s.term+' · Direction '+signed(s.direction)+' · Intensity '+s.intensity+' · Credibility '+s.credibility+' · Depth '+s.depth+' · Age '+s.age.toFixed(1)+' days · Time weight '+Math.exp(-lambdas[scoreIndex()]*s.age).toPrecision(3)));
+    details.append(evidenceLink(s),freshnessBadge(s),element('p',s.tool+' · '+s.term+' · Direction '+signed(s.direction)+' · Intensity '+s.intensity+' · Credibility '+s.credibility+' · Depth '+s.depth));
   }
   info.append(details);
   info.scrollTop=0;
@@ -1632,8 +1700,7 @@ function feedRecords(text) {
     return (Array.isArray(rows) ? rows : [rows]).map(row => ({
       data: row,
       text: typeof row === 'string' ? row : JSON.stringify(row),
-      date: row?.publishedAt ?? row?.published ?? row?.date ?? row?.seendate ?? row?.pubDate,
-      age: row?.age_in_days ?? row?.age,
+      date: row?.publishedAt ?? row?.published ?? row?.date ?? row?.seendate ?? row?.pubDate ?? row?.updated ?? row?.datePublished ?? row?.dateModified,
       intensity: row?.intensity ?? row?.materiality
     }));
   } catch {
@@ -1644,11 +1711,31 @@ function feedRecords(text) {
     }));
   }
 }
-function ageInDays(record) {
-  if (Number.isFinite(record.age)) return Math.max(0, record.age);
-  const date = String(record.date ?? '').replace(/^(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)Z$/, '$1-$2-$3T$4:$5:$6Z');
-  const timestamp = Date.parse(date);
-  return Number.isFinite(timestamp) ? Math.max(0, (Date.now() - timestamp) / 86400000) : 0;
+function signalDate(...dates) {
+  for (const date of dates) {
+    const timestamp = Date.parse(String(date ?? '').replace(/^(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)Z$/, '$1-$2-$3T$4:$5:$6Z'));
+    if (Number.isFinite(timestamp)) return {date:new Date(timestamp).toISOString(), date_unknown:false};
+  }
+  return {date:'',date_unknown:true};
+}
+function ageInDays(record, now=scoreTime) {
+  const timestamp = Date.parse(record.date);
+  return record.date_unknown || !Number.isFinite(timestamp) ? 14 : Math.max(0,(now-timestamp)/86400000);
+}
+function freshness(signal,index,offset=0) {
+  return Math.exp(-lambdas[index]*(ageInDays(signal)-offset));
+}
+function freshnessBadge(signal) {
+  const days = ageInDays(signal);
+  const weight = freshness(signal,scoreIndex());
+  const unknown = signal.date_unknown || !Number.isFinite(Date.parse(signal.date));
+  const age = unknown ? 'Date unknown' : days >= 1 ? Math.floor(days)+'d ago'
+    : days >= 1/24 ? Math.floor(days*24)+'h ago' : Math.floor(days*1440)+'m ago';
+  const stale = weight < .2;
+  const label = age + (stale ? ' · Stale' : '') + ' · Freshness: ' + (weight < .001 ? '<0.001' : weight.toFixed(3)) + 'x';
+  const badge = element('small',label,'freshness'+(stale?' stale':''));
+  badge.title = unknown ? 'Undated sources are weighted as 14 days old' : new Date(signal.date).toUTCString();
+  return badge;
 }
 function normalizeText(value) {
   return ' ' + value.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim() + ' ';
@@ -1770,15 +1857,16 @@ function headlineHits(title, words) {
 }
 
 function parseSource(text) {
-  if (!/<rss\b/i.test(text)) return feedRecords(text);
+  if (!/<(?:rss|feed)\b/i.test(text)) return feedRecords(text);
   const xml = new DOMParser().parseFromString(text, 'application/xml');
   if (xml.querySelector('parsererror')) throw Error('Invalid RSS');
-  return Array.from(xml.querySelectorAll('item'), row => {
+  return Array.from(xml.querySelectorAll('item,entry'), row => {
     const get = tag => row.querySelector(tag)?.textContent.trim();
     const publisher = get('source');
     let title = get('title') || '';
     if (publisher && title.endsWith(' - ' + publisher)) title = title.slice(0,-publisher.length-3);
-    return {text:title, date:get('pubDate'), data:{title,publisher,link:get('link')}};
+    return {text:title, ...signalDate(get('pubDate'),get('published'),get('updated')),
+      data:{title,publisher:publisher || get('author'),link:row.querySelector('link')?.getAttribute('href') || get('link')}};
   });
 }
 
@@ -1806,6 +1894,7 @@ async function runTool(tool, item, query='', signal) {
       const response = await fetch(endpoint+(news && typeof query==='string' && query ? '&term='+encodeURIComponent(query) : ''), {credentials:'omit', referrerPolicy:'no-referrer',signal:AbortSignal.any([requestTimeout(20000),...(signal?[signal]:[])])});
       if (!response.ok) throw Error('Unavailable');
       for (const record of parseSource(await response.text())) {
+        Object.assign(record,signalDate(record.date,response.headers?.get('last-modified')));
         const data = record.data ?? {};
         if(sec && data.source) check.link=data.source;
         const title = String(data.title || record.text).slice(0,350);
@@ -1830,9 +1919,9 @@ async function runTool(tool, item, query='', signal) {
         const inferred = /\b(severe|major|critical|shutdown|emergency)\b/i.test(title) ? .9 : /\b(minor|limited|rumor)\b/i.test(title) ? .2 : .5;
         const intensity = Number.isFinite(record.intensity) ? Math.max(0, Math.min(1, record.intensity)) : inferred;
         events.push({branch,path:JSON.stringify(branch.slice(0,item.depth ?? 2)),title,link:String(data.link || data.url || url),
-          date:Number.isFinite(Date.parse(record.date)) ? new Date(record.date).toISOString().slice(0,10) : '',
+          date:record.date,date_unknown:record.date_unknown,
           tool:tool.name,toolId:tool.id,factors:factors(hits,metrics),term:[...hits,...metrics].map(hit=>hit.term+' ('+(hit.weight ?? hit.value)+')').join(', '),
-          direction,intensity,qualitative,quantitative,credibility:tool.credibility,age:ageInDays(record)});
+          direction,intensity,qualitative,quantitative,credibility:tool.credibility});
       }
       check.status=events.length>before ? (events.length-before)+' scored' : 'No weighted matches';
     } catch { failures++; }

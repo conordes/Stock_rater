@@ -11,6 +11,8 @@ import re
 import socket
 import sys
 import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import urllib.error
 import urllib.request
 from html.parser import HTMLParser
@@ -210,7 +212,8 @@ def fetch(url):
         charset = response.headers.get_content_charset() or 'utf-8'
         text = raw.decode(charset, errors='replace')
         kind = classify(response.headers.get('Content-Type', ''), text)
-        return {'url': final, 'text': text, 'kind': kind}
+        return {'url': final, 'text': text, 'kind': kind,
+                'modified': response.headers.get('Last-Modified')}
 
 
 def classify(content_type, text):
@@ -227,6 +230,40 @@ def classify(content_type, text):
     raise ValueError('This file is not a web page')
 
 
+def first_date(*values):
+    for value in values:
+        if not isinstance(value, str) or not value.strip():
+            continue
+        try:
+            try:
+                dt = datetime.fromisoformat(value.strip().replace('Z', '+00:00'))
+            except ValueError:
+                dt = parsedate_to_datetime(value)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc).isoformat()
+        except (ValueError, TypeError, OverflowError):
+            continue
+    return ''
+
+
+def structured_dates(text):
+    for match in re.finditer(r'<script\b[^>]*application/ld\+json[^>]*>(.*?)</script\s*>', text, re.I | re.S):
+        try:
+            data = json.loads(match.group(1))
+        except (ValueError, RecursionError):
+            continue
+        stack = [data]
+        while stack:
+            obj = stack.pop()
+            if isinstance(obj, list):
+                stack.extend(reversed(obj))
+            elif isinstance(obj, dict):
+                yield obj.get('datePublished')
+                yield obj.get('dateModified')
+                stack.extend(reversed(obj.values()))
+
+
 def parse_html(text, url):
     stripped = re.sub(r'<(script|style|svg|template)\b[^>]*>.*?</\1>', ' ', text, flags=re.I | re.S)
     parser = PageParser()
@@ -235,13 +272,9 @@ def parse_html(text, url):
     title = tidy(' '.join(parser.title_parts))[:180] or host_key(url) or 'Page'
     body = tidy(''.join(parser.text_parts))
     summary = (parser.metas.get('description') or parser.metas.get('og:description') or '').strip()
-    date = ''
-    for key in ('article:published_time', 'pubdate', 'date', 'dc.date', 'og:updated_time'):
-        if parser.metas.get(key):
-            date = parser.metas[key]
-            break
-    if not date and parser.dates:
-        date = parser.dates[0]
+    keys = ('article:published_time', 'pubdate', 'date', 'dc.date', 'article:modified_time', 'og:updated_time')
+    date = (first_date(*(parser.metas.get(k) for k in keys))
+            or first_date(*structured_dates(text)) or first_date(*parser.dates))
     links = []
     unique = set()
     for href in parser.hrefs:
@@ -284,7 +317,7 @@ def parse_feed(text, url):
             if name == 'title' and not title:
                 title = tidy(value)[:180]
             elif name in {'pubdate', 'published', 'updated', 'date'} and not date:
-                date = value
+                date = first_date(value)
             elif name in {'description', 'summary', 'content'} and not summary:
                 summary = tidy(strip_tags(value))
             elif name == 'link' and not link:
@@ -343,6 +376,19 @@ def json_title(data, url):
 
 
 def records_from(fetched, job):
+    records, links = extract_records(fetched, job)
+    now = datetime.now(timezone.utc)
+    for record in records:
+        data = record.get('data')
+        fields = data if isinstance(data, dict) else {}
+        date = first_date(record.get('date'), fields.get('datePublished'), fields.get('publishedAt'),
+                          fields.get('date'), fields.get('updated'), fields.get('dateModified'), fetched.get('modified'))
+        age = max(0, (now - datetime.fromisoformat(date)).total_seconds() / 86400) if date else 14
+        record.update(date=date, date_unknown=not date, age_in_days=age)
+    return records, links
+
+
+def extract_records(fetched, job):
     url = fetched['url']
     kind = fetched['kind']
     text = fetched['text']

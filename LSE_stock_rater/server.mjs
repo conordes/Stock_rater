@@ -100,7 +100,7 @@ createServer(async (request, response) => {
     return;
   }
   if (url.pathname === '/ticker') {
-    const normalize = s => s.toLowerCase().replace(/[.,]/g,'').replace(/\s+(incorporated|inc|corp|corporation|ltd|plc|nv|co|limited)$/,'').trim();
+    const normalize = s => s.trim().toLowerCase().replace(/\.com\b/g,'').replace(/[.,]/g,'').replace(/\s+(incorporated|inc|corp|corporation|ltd|plc|nv|co|limited)$/,'').replace(/\s+com$/,'').trim();
     const name = normalize(url.searchParams.get('name') || '');
     try {
       const feed = await fetch('https://www.sec.gov/files/company_tickers.json', {

@@ -222,7 +222,7 @@
     <section class="panel tree-panel">
       <div class="panel-heading">
         <div><h3>Connection Tree</h3><small id="scoreMode">Sample connections · Weighted signals</small></div>
-        <div class="rating"><small>Stock Rater Score</small><div id="score"></div></div>
+        <div class="rating"><small>Stock Rater Score</small><div id="score"></div><select id="treePeriod" aria-label="Tree timeframe"></select></div>
       </div>
 
       <div class="canvas">
@@ -237,6 +237,7 @@
       </div>
       <div id="inspector" hidden><div id="info"></div><button class="quiet" id="dismiss" aria-label="Close inspector">✕</button></div>
     </section>
+    <details id="evidence"><summary id="evidenceSummary">Evidence</summary><ul id="signalList"></ul></details>
     <details><summary id="sourceSummary">Sweep sources</summary><ul id="sources"></ul></details>
   </section>
 </main>

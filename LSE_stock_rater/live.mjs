@@ -19,7 +19,8 @@ async function secRecords(ticker) {
     cik = String(company.cik_str).padStart(10, '0');
   }
   const source = 'https://data.sec.gov/api/xbrl/companyfacts/CIK' + cik + '.json';
-  const data = await (await download(source)).json();
+  const filing = await download(source);
+  const data = await filing.json();
   const facts = data.facts['us-gaap'] ?? data.facts['ifrs-full'];
   const sales = facts.RevenueFromContractWithCustomerExcludingAssessedTax ?? facts.Revenue ?? facts.Revenues;
   const currency = Object.keys(sales.units)[0];
@@ -48,7 +49,11 @@ async function secRecords(ticker) {
   function compare(metric, label, actual, prior, percent = false) {
     if (!Number.isFinite(actual) || !Number.isFinite(prior)) return;
     const format = value => percent ? value.toFixed(2) + '%' : currency + ' ' + (value / 1e6).toLocaleString('en-US', {maximumFractionDigits: 2}) + 'm';
-    records.push({ metric, label, actual, previous: prior, date: current.filed, link, source,
+    const date = current.filed || filing.headers.get('last-modified');
+    const published = Date.parse(date);
+    records.push({ metric, label, actual, previous: prior, date, link, source,
+      date_unknown: !Number.isFinite(published),
+      age_in_days: Number.isFinite(published) ? Math.max(0, (Date.now()-published)/86400000) : 14,
       title: label + ' · FY' + previous.end.slice(0,4) + ' ' + format(prior) + ' → FY' + current.end.slice(0,4) + ' ' + format(actual),
       issuer: data.entityName, form: current.form });
   }
@@ -72,8 +77,11 @@ export async function liveFeed(url, response) {
     const term = url.searchParams.get('term') || '';
     if (term && !/^[\p{L}\p{N} -]{2,55}$/u.test(term)) return response.writeHead(400).end();
     rss.search = new URLSearchParams({q: search + (term ? ' "' + term + '"' : '') + ' when:60d', hl:'en-US', gl:'US', ceid:'US:en'});
-    const xml = await (await download(rss)).text();
-    if (!xml.includes('<item>')) throw new Error('No headlines');
+    const feed = await download(rss);
+    const xml = await feed.text();
+    if (!/<(?:item|entry)\b/i.test(xml)) throw new Error('No headlines');
+    const modified = feed.headers.get('last-modified');
+    if (modified) response.setHeader('Last-Modified', modified);
     return response.writeHead(200, { 'Content-Type':'application/xml', 'Cache-Control':'no-store' }).end(xml);
   } catch {
     return response.writeHead(503).end('Feed unavailable');

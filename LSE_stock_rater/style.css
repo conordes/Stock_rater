@@ -354,6 +354,12 @@ main nav svg { width:19px; height:19px; fill:none; stroke:currentColor; stroke-w
 #info details a { display:block; margin-top:10px; }
 #info > a { display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 #info { min-width:0; }
+#treePeriod { width:auto; margin-top:6px; padding:4px 8px; font-size:13px; min-height:30px; }
+#signalList { padding:0; max-height:310px; overflow:auto; margin:8px 0; }
+#signalList li { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:6px 12px; border-bottom:1px solid var(--line); padding:10px 0; }
+#signalList a { color:var(--mint); flex:1 1 270px; overflow-wrap:anywhere; }
+#signalList .freshness, #info .freshness { display:inline-block; background:#20332e; color:var(--mint); font-size:12px; padding:4px 8px; border-radius:6px; margin:3px 0; }
+#signalList .stale, #info .stale { color:#c1b498; background:#302d26; }
 #tree .node small { display:block; font-size:10px; color:inherit; }
 
 /* Landing and guide */
