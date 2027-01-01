@@ -3,10 +3,88 @@ const API_BASE = window.location.hostname.includes('onrender.com') || window.loc
   : 'https://stock-rater-rtoj.onrender.com';
 
 // Give requests made during a cold start extra time without blocking rendering.
-let warmingUp = true;
-fetch(API_BASE + '/health').catch(() => {}).finally(() => { warmingUp = false; });
+const connectionMonitor = monitorSweeper();
 function requestTimeout(ms) {
-  return AbortSignal.timeout(ms + (warmingUp ? 55000 : 0));
+  return AbortSignal.timeout(ms + (connectionMonitor.connected() ? 0 : 55000));
+}
+
+function monitorSweeper() {
+  const strip=document.getElementById('connection');
+  const label=document.getElementById('connectionText');
+  const retry=document.getElementById('retryConnection');
+  const messages={
+    connecting:label.textContent,
+    connected:'Sweeper connected',
+    offline:'Sweeper offline — retrying...'
+  };
+  let timer,request,lastSuccess=0,started=Date.now();
+  const waiting=new Set();
+  const connected=()=>strip.dataset.state==='connected';
+  function show(state) {
+    if (strip.dataset.state===state) return;
+    strip.dataset.state=state;
+    label.textContent=messages[state];
+    retry.hidden=state!=='offline';
+  }
+  async function probe() {
+    clearTimeout(timer);
+    const controller=new AbortController();
+    request=controller;
+    const begin=Date.now();
+    const timeout=setTimeout(()=>controller.abort(),2500);
+    let ok=false;
+    try {
+      const response=await fetch(API_BASE+'/health',{cache:'no-store',signal:controller.signal});
+      ok=response.status===200 && (await response.json())?.ok===true;
+    } catch { /* A cold server can time out or return a temporary HTML page. */ }
+    finally { clearTimeout(timeout); }
+    if (controller!==request) return;
+    request=null;
+    if (ok) {
+      lastSuccess=Date.now();
+      show('connected');
+      for (const ready of waiting) ready();
+      timer=setTimeout(probe,60000);
+    } else {
+      if (connected()) started=begin;
+      const offline=Date.now()-started>=60000;
+      show(offline?'offline':'connecting');
+      timer=setTimeout(probe,offline?10000:Math.max(0,2500-(Date.now()-begin)));
+    }
+  }
+  function restart() {
+    request?.abort();
+    started=Date.now();
+    show('connecting');
+    probe();
+  }
+  retry.onclick=restart;
+  window.addEventListener('online',restart);
+  window.addEventListener('offline',()=>{
+    clearTimeout(timer);
+    request?.abort();
+    request=null;
+    started=Date.now()-60000;
+    show('offline');
+    timer=setTimeout(probe,10000);
+  });
+  function ready(signal) {
+    if (signal.aborted) return false;
+    if (connected() && Date.now()-lastSuccess<5000) return true;
+    return new Promise(resolve=>{
+      function finish(ok) {
+        waiting.delete(resume);
+        signal.removeEventListener('abort',cancel);
+        resolve(ok);
+      }
+      const resume=()=>finish(true),cancel=()=>finish(false);
+      waiting.add(resume);
+      signal.addEventListener('abort',cancel,{once:true});
+      if (connected() || strip.dataset.state==='offline') restart();
+    });
+  }
+  probe();
+  return {connected,ready};
 }
 
 const key = 'stock-rater.companies.v1';
@@ -1155,20 +1233,22 @@ async function sweep(item) {
   run.disabled = true;
   inspector.hidden = true;
   byId('progress').hidden = false;
-  stage.textContent='Looking up the company…';
-  const ticker = await resolveTicker(item, signal);
-  const target = {...item,ticker};
-  const quote = fetchQuote(target, signal);
-  let progressText = '';
-  const checks = checkSources(target, update => {
-    progressText=update.stage;
-    stage.textContent=progressText;
-  },signal).catch(()=>null);
   byId('detailKit').querySelectorAll('select, button').forEach(control => control.disabled = true);
   bar.value=0;
   bar.removeAttribute('value');
-  stage.textContent=progressText || 'Checking sources…';
-  const [result, sourceChecks] = await Promise.all([quote, checks]);
+  stage.textContent='Sweep queued. It will start when the sweeper connects.';
+  let ticker,target,result,sourceChecks;
+  if (await connectionMonitor.ready(signal) && !signal.aborted && companies.includes(item)) {
+    stage.textContent='Looking up the company…';
+    ticker = await resolveTicker(item, signal);
+    target = {...item,ticker};
+    const quote = fetchQuote(target, signal);
+    stage.textContent='Checking sources…';
+    const checks = checkSources(target, update => {
+      stage.textContent=update.stage;
+    },signal).catch(()=>null);
+    [result, sourceChecks] = await Promise.all([quote, checks]);
+  }
   bar.value=signal.aborted || !sourceChecks ? 0 : 100;
   stopSweep.hidden=true;
   const discovery = sourceChecks?.discovery;

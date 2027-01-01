@@ -9,6 +9,22 @@
 }
 * { box-sizing: border-box; }
 body { margin: 0; }
+#connection {
+  display:flex; justify-content:center; align-items:center; gap:9px;
+  min-height:30px; padding:5px 14px; position:relative; overflow:hidden;
+  background:#14191a; color:#ffce75; font-size:12px; line-height:1.5;
+}
+#connection::before { content:""; flex:0 0 7px; height:7px; border-radius:50%; background:currentColor; }
+#connection[data-state="connected"] { color:var(--mint); }
+#connection[data-state="offline"] { color:#ff9393; }
+#connection[data-state="connecting"]::after {
+  content:""; position:absolute; bottom:0; left:0; width:36%; height:2px;
+  background:linear-gradient(90deg,transparent,currentColor,transparent);
+  animation:connecting 1.6s linear infinite;
+}
+@keyframes connecting { from { transform:translateX(-100%); } to { transform:translateX(280%); } }
+@media (prefers-reduced-motion:reduce) { #connection[data-state="connecting"]::after { animation:none; width:100%; } }
+#retryConnection { color:inherit; padding:2px 10px; min-height:24px; font-size:12px; border-color:#7a4545; }
 .top { border-bottom: 1px solid #282e31; background: #141719; }
 .top-inner, main { width: min(1120px, calc(100% - 64px)); margin-inline: auto; }
 .top-inner, .brand, .local, .panel-heading, .actions { display: flex; align-items: center; }
@@ -382,7 +398,7 @@ main nav svg { width:19px; height:19px; fill:none; stroke:currentColor; stroke-w
 .welcome-header,.entry-actions,.entry-actions a { display:flex; align-items:center; }
 .welcome-header { height:96px; justify-content:flex-end; }
 .pitch span,.steps small { color:var(--mint); }
-#landing { min-height:calc(100svh - 96px); display:grid; grid-template-columns:1.38fr 1fr; gap:6%; align-items:center; padding:30px 0 12vh; }
+#landing { min-height:calc(100svh - 126px); display:grid; grid-template-columns:1.38fr 1fr; gap:6%; align-items:center; padding:30px 0 12vh; }
 .market { width:100%; background:radial-gradient(ellipse,#18362c55,transparent 72%); }
 .sprout { transition:filter .2s; outline:none; }
 .sprout:hover,.sprout:focus-visible { filter:drop-shadow(0 0 9px #82e5bc60) brightness(1.24); }

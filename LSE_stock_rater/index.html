@@ -9,6 +9,10 @@
 <script src="app.js" defer></script>
 </head>
 <body>
+<div id="connection" data-state="connecting">
+  <span id="connectionText" role="status">Connecting to sweeper server (Render may take ~30s to wake up)...</span>
+  <button type="button" id="retryConnection" hidden>Retry</button>
+</div>
 <div id="welcome" hidden>
   <header class="welcome-header">
     <a href="#home" class="brand" aria-label="Stock rater home"><span class="mark" aria-hidden="true">▂▅▇</span>Stock rater</a>
