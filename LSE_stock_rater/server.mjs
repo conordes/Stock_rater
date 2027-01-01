@@ -5,6 +5,10 @@ import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { liveFeed, download } from './live.mjs';
+import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
+import { lookup } from 'node:dns/promises';
+import { BlockList, isIP } from 'node:net';
 
 const sweepScript = fileURLToPath(new URL('./sweep.py', import.meta.url));
 const cachePath = join(await mkdtemp(join(tmpdir(), 'stock-rater-')), 'pages.sqlite');
@@ -103,6 +107,11 @@ createServer(async (request, response) => {
     response.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end('{"ok":true}');
     return;
   }
+  if (url.pathname === '/check-link') {
+    if (request.method !== 'GET') return response.writeHead(405).end();
+    const result=await checkLink(url.searchParams.get('url'));
+    return response.writeHead(result.label==='Invalid URL'?400:200,{'Content-Type':'application/json','Cache-Control':'no-store'}).end(JSON.stringify(result));
+  }
   if (url.pathname === '/ticker') {
     const normalize = s => s.trim().toLowerCase().replace(/\.com\b/g,'').replace(/[.,]/g,'').replace(/\s+(incorporated|inc|corp|corporation|ltd|plc|nv|co|limited)$/,'').replace(/\s+com$/,'').trim();
     const name = normalize(url.searchParams.get('name') || '');
@@ -117,7 +126,7 @@ createServer(async (request, response) => {
   if (url.pathname === '/crawl') return crawlPages(request, response);
   if (url.pathname === '/quote') {
     const symbol = url.searchParams.get('ticker') ?? '';
-    if (!/^[A-Z][A-Z0-9.-]{0,7}$/.test(symbol)) {
+    if (!/^[A-Z0-9][A-Z0-9.-]{0,19}$/.test(symbol)) {
       response.writeHead(400).end();
       return;
     }
@@ -128,11 +137,11 @@ createServer(async (request, response) => {
       if (!feed.ok) throw new Error('Quote unavailable');
       const meta = (await feed.json()).chart.result[0].meta;
       const price = meta.regularMarketPrice;
-      if (meta.currency !== 'USD' || meta.symbol !== symbol || !Number.isFinite(price) || price <= 0) {
+      if (!/^[A-Za-z]{3}$/.test(meta.currency || '') || meta.symbol !== symbol || !Number.isFinite(price) || price <= 0) {
         throw new Error('Invalid quote');
       }
       response.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-      response.end(JSON.stringify({ price }));
+      response.end(JSON.stringify({ price,currency:meta.currency }));
     } catch {
       response.writeHead(503).end();
     }
@@ -192,4 +201,88 @@ async function review(req,res) {
         !Array.isArray(noise_flags)||!noise_flags.every(i=>Number.isInteger(i)&&i>=1&&i<=count)) return send(502);
     return send(200,{ai_score,delta_note,key_driver,noise_flags:[...new Set(noise_flags)]});
   } catch { return send(502); }
+}
+
+const privateAddresses=new BlockList();
+for (const range of ['0.0.0.0/8','10.0.0.0/8','100.64.0.0/10','127.0.0.0/8','169.254.0.0/16',
+  '172.16.0.0/12','192.0.0.0/24','192.0.2.0/24','192.88.99.0/24','192.168.0.0/16',
+  '198.18.0.0/15','198.51.100.0/24','203.0.113.0/24','224.0.0.0/3','2001::/23','2001:db8::/32','2002::/16','3fff::/20']) {
+  const [ip,bits]=range.split('/');
+  privateAddresses.addSubnet(ip,Number(bits),isIP(ip)===6?'ipv6':'ipv4');
+}
+function publicAddress({address,family}) {
+  if (family===6 && !/^[23][0-9a-f]{3}:/i.test(address)) return false;
+  return !privateAddresses.check(address,family===6?'ipv6':'ipv4');
+}
+async function probeLink(url,method,signal) {
+  if (!['http:','https:'].includes(url.protocol) || url.username || url.password || url.port) throw Error('Invalid URL');
+  const host=url.hostname.replace(/^\[|\]$/g,'');
+  const addresses=await lookup(host,{all:true});
+  signal.throwIfAborted();
+  if (!addresses.length || !addresses.every(publicAddress)) throw Error('Non-public URL');
+  // Pin the validated address for this hop while preserving TLS hostname checks.
+  const {address,family}=addresses.find(a=>a.family===4) || addresses[0];
+  const send=url.protocol==='https:'?httpsRequest:httpRequest;
+  return new Promise((resolve,reject)=>{
+    const req=send(url,{method,signal,agent:false,family,autoSelectFamily:false,
+      lookup:(_host,_options,done)=>done(null,address,family),
+      headers:{'User-Agent':'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        Accept:'application/rss+xml, application/atom+xml, application/json, text/html, */*'}},res=>{
+      resolve({status:res.statusCode,location:res.headers.location,
+        contentType:(res.headers['content-type']||'').split(';')[0].trim().toLowerCase()});
+      res.destroy();
+    });
+    req.on('error',reject);
+    req.end();
+  });
+}
+async function checkLink(raw) {
+  const result={ok:false,status:0,finalUrl:'',redirected:false,permanent:false,contentType:'',label:'Invalid URL'};
+  let url;
+  try { url=new URL(raw); } catch { return result; }
+  const signal=AbortSignal.timeout(6000);
+  const timeout=new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true}));
+  let method='HEAD', permanent=true;
+  try {
+    // Follow redirects explicitly so every destination is checked and pinned,
+    // and temporary hops never become a saved replacement.
+    for (let hop=0;hop<=20;) {
+      result.finalUrl=url.href;
+      const {status,location,contentType}=await Promise.race([probeLink(url,method,signal),timeout]);
+      if ([301,302,303,307,308].includes(status) && location) {
+        permanent=permanent && (status===301 || status===308);
+        result.redirected=true;
+        url=new URL(location,url);
+        hop++;
+        continue;
+      }
+      const success=status>=200 && status<300;
+      const readable=/^(?:text\/[^;]+|application\/(?:[\w.-]+\+)?(?:json|xml|rss|atom|html))$/.test(contentType);
+      if (method==='HEAD' && ([401,403,404,405,501].includes(status) || (success && !readable))) {
+        method='GET';
+        continue;
+      }
+      result.status=status;
+      result.contentType=contentType;
+      result.ok=success && readable;
+      result.permanent=result.ok && result.redirected && permanent;
+      if (result.ok) result.label=result.redirected?'Redirected':'Valid';
+      else if (success) result.label='Unsupported content type';
+      else result.label=({401:'Blocked (401)',403:'Blocked (403)',404:'Not found (404)',410:'Retired (410)',
+        408:'Timed out',429:'Rate limited (429)',504:'Timed out'})[status] ||
+        (status>=500?'Server error ('+status+')':'HTTP '+status);
+      return result;
+    }
+    result.label='Unreachable';
+    result.reason='Too many redirects';
+  } catch (err) {
+    const invalid=['Invalid URL','Non-public URL'].includes(err.message);
+    result.label=signal.aborted || err.code==='ETIMEDOUT'?'Timed out':
+      invalid && !result.redirected?'Invalid URL':'Unreachable';
+    if (invalid) {
+      result.finalUrl='';
+      result.reason='Only public HTTP and HTTPS links on standard ports are supported.';
+    }
+  }
+  return result;
 }

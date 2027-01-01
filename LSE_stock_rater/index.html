@@ -105,6 +105,11 @@
       <form id="company">
         <div class="fields">
           <div><label for="name">Company name</label><input id="name" required placeholder="e.g. ASML" autocomplete="off"></div>
+          <div>
+            <label for="ticker">Ticker / Market quote (optional)</label>
+            <input id="ticker" placeholder="e.g. ASML, AAPL, SIEGY, SIE.DE" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-describedby="tickerHelp">
+            <small id="tickerHelp">Leave blank to auto-detect, or enter a Yahoo Finance / exchange symbol for non-US stocks.</small>
+          </div>
           <div><label for="url">Custom links</label><div class="entry"><input id="url" inputmode="url" placeholder="https://example.com" autocomplete="off"><button type="button" id="add-url">＋ Add link</button></div><ul id="links" class="links" aria-label="Source links"></ul></div>
           <div><label for="notes">Research notes</label><textarea id="notes" placeholder="Paste raw company data or write your research notes here…"></textarea></div>
           <div><label for="tag">Custom tags</label><div class="entry"><input id="tag" placeholder="e.g. Semiconductors" autocomplete="off"><button type="button" id="add-tag">＋ Add tag</button></div><ul id="tags" class="tags" aria-label="Company tags"></ul></div>
@@ -119,7 +124,7 @@
   </div>
   </section>
   <section id="table">
-    <div class="intro"><h2>Companies Table</h2><p>USD prices · Weighted scores after sweeping · Scores from matched sources</p></div>
+    <div class="intro"><h2>Companies Table</h2><p>Prices in listing currency · Weighted scores after sweeping · Scores from matched sources</p></div>
     <div class="board">
       <section class="panel">
         <div class="tools">
@@ -181,7 +186,10 @@
           <div><label for="toolName">Sweeper Name</label><input id="toolName" required maxlength="80" placeholder="EU Trade &amp; Tariff Tracker"></div>
           <div><label for="note">Description</label><textarea id="note" maxlength="400" placeholder="What does this sweeper track?"></textarea></div>
           <div><label for="cred">Source Credibility Weight</label><input type="number" id="cred" min="0.5" max="1.5" step="any" required value="1"></div>
-          <div><label for="endpoint">Source Links</label><div class="entry"><input id="endpoint" inputmode="url" placeholder="https://example.org/feed"><button type="button" id="addSource">+ Add link</button></div><ul class="links" id="sourceList"></ul></div>
+          <div><label for="endpoint">Source Links</label><div class="entry"><input id="endpoint" inputmode="url" placeholder="https://example.org/feed"><button type="button" id="addSource">+ Add link</button></div>
+            <div class="link-actions"><button type="button" id="checkLinks">Check links</button><small id="linkSummary" role="status"></small></div>
+            <ul class="links" id="sourceList"></ul>
+          </div>
           <div class="pair"><button type="button" id="editWords">Qualitative</button><button type="button" id="editMetrics">Quantitative</button></div>
         </div>
         <div class="actions"><button class="primary">Save Sweeper</button><span id="toolStatus" role="status"></span></div>

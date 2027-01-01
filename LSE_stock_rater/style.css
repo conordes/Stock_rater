@@ -67,6 +67,13 @@ ul { list-style: none; padding: 0; }
 .tags:not(:empty), .links:not(:empty) { margin-top: 9px; }
 .tags li, .links li { display: flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; padding: 0 5px 0 9px; border: 1px solid #345347; background: #1c2c26; border-radius: 8px; color: #a3ebce; font-size: 12px; overflow-wrap: anywhere; }
 .links a { color: inherit; min-width: 0; }
+.link-actions { display:flex; align-items:center; gap:10px; margin-top:9px; }
+.link-actions button, #sourceList button { min-height:28px; font-size:12px; padding:4px 8px; }
+#sourceList li { width:100%; flex-wrap:wrap; padding:6px 8px; background:#121719; border-color:var(--line); }
+#sourceList .url-text { flex:1 1 135px; min-width:0; }
+#sourceList .link-pill { font-size:11px; font-weight:600; padding:4px 8px; border-radius:12px; }
+#sourceList small { flex-basis:100%; color:#ffda8a; }
+#sourceList .replace-link { color:var(--mint); }
 .remove { background: transparent; border: 0; min-width: 28px; min-height: 30px; padding: 0; color: inherit; flex-shrink: 0; }
 .count { color: var(--mint); background: #23372f; border-radius: 7px; padding: 3px 8px; font-size: 12px; }
 .library-body { padding: 16px; }

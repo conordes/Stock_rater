@@ -91,6 +91,8 @@ const key = 'stock-rater.companies.v1';
 const byId = id => document.getElementById(id);
 const form = byId('company');
 const nameField = byId('name');
+const tickerField = byId('ticker');
+tickerField.addEventListener('input',()=>tickerField.setCustomValidity(''));
 const notes = byId('notes');
 const search = byId('search');
 const status = byId('status');
@@ -221,7 +223,7 @@ connectField('tag', 'add-tag', addTag);
 function renderSaved() {
   const list = byId('saved');
   const query = search.value.trim().toLowerCase();
-  const matches = companies.filter(company => company.name.toLowerCase().includes(query));
+  const matches = companies.filter(company => (company.name+' '+(company.ticker||'')).toLowerCase().includes(query));
   byId('count').textContent = companies.length;
   byId('load').disabled = !selectedId;
   list.replaceChildren();
@@ -240,7 +242,7 @@ function renderSaved() {
     const avatar = document.createElement('span');
     avatar.className = 'avatar';
     avatar.setAttribute('aria-hidden', 'true');
-    avatar.textContent = company.name.slice(0, 2).toUpperCase();
+    avatar.textContent = badgeSymbol(company);
     const content = document.createElement('span');
     content.className = 'item-text';
     content.textContent = company.name;
@@ -277,6 +279,8 @@ function openCompany(company) {
   editingId = company?.id ?? null;
   selectedId = editingId;
   nameField.value = company?.name ?? '';
+  tickerField.value = company?.ticker ?? '';
+  tickerField.setCustomValidity('');
   notes.value = company?.notes ?? '';
   byId('url').value = '';
   byId('tag').value = '';
@@ -304,13 +308,21 @@ form.addEventListener('submit', event => {
     nameField.reportValidity();
     return;
   }
+  const ticker=tickerField.value.trim().toUpperCase();
+  if (ticker && !/^[A-Z0-9][A-Z0-9.-]{0,19}$/.test(ticker)) {
+    tickerField.setCustomValidity('Enter a symbol such as SIE.DE or leave blank.');
+    tickerField.reportValidity();
+    return;
+  }
+  tickerField.value=ticker;
   if (!addLink() || !addTag()) return;
   const id = editingId ?? crypto.randomUUID();
   const saved = companies.find(item=>item.id===id);
   const company = {
     ...saved,
-    ...(saved && saved.name.toLowerCase() !== name.toLowerCase() ? {price:null, quoted:false} : {}),
-    ticker: (saved?.name.toLowerCase() === name.toLowerCase() && saved.ticker) || samples.find(c=>c.name.toLowerCase()===name.toLowerCase())?.ticker || '',
+    ...(saved && (saved.name.toLowerCase() !== name.toLowerCase() || ticker!==(saved.ticker||'')) ?
+      {price:null, quoted:false,currency:null,quoteSymbol:null} : {}),
+    ticker,
     equipped: saved?.equipped ?? defaultFeeds(),
     id, name, notes: notes.value, links: [...links], tags: [...tags],
     depth: saved?.depth ?? 2
@@ -368,7 +380,9 @@ const query = byId('query');
 const tagFilter = byId('tagFilter');
 const direction = byId('direction');
 const country = byId('country');
-const money = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
+function badgeSymbol(item) {
+  return item.ticker || item.quoteSymbol || item.name.slice(0,2).toUpperCase();
+}
 
 function setOptions(select, label, values) {
   const previous = select.value;
@@ -488,7 +502,7 @@ function renderTable() {
   body.replaceChildren();
   const term = query.value.trim().toLowerCase();
   for (const item of companies) {
-    const ticker = item.ticker || item.name.slice(0, 2).toUpperCase();
+    const ticker = badgeSymbol(item);
     const places = item.countries ?? [];
     const delta = currentChange(item);
     const trend = delta > 0 ? 'Up' : delta < 0 ? 'Down' : 'Flat';
@@ -535,6 +549,7 @@ const stage = byId('stage');
 const bar = document.querySelector('progress');
 const inspector = byId('inspector');
 let activeSweep = null;
+let liveTree = null;
 let sweepController;
 const stopSweep=byId('stopSweep');
 stopSweep.onclick=()=>sweepController?.abort();
@@ -544,8 +559,14 @@ function sourceCount(item) {
 }
 
 function quoteLabel(item) {
-  return item.quoted === true && Number.isFinite(item.price) && item.price > 0
-    ? money.format(item.price) + ' · Market' : 'NA';
+  if (!item.quoted || !Number.isFinite(item.price) || item.price<=0) return 'NA';
+  const currency=item.currency ?? 'USD';
+  if (!/^[a-z]{3}$/i.test(currency)) return 'NA';
+  const price=currency==='GBp' || currency==='GBX'
+    ? item.price.toLocaleString('en-GB',{minimumFractionDigits:2,maximumFractionDigits:4})+'p'
+    : new Intl.NumberFormat('en-US',{style:'currency',currency}).format(item.price);
+  const label=item.quoteSymbol && item.ticker && item.quoteSymbol!==item.ticker ? item.quoteSymbol+' · ' : '';
+  return label+price+' · Market';
 }
 
 // Keep a bounded, company-specific index. Only public news terms go to search.
@@ -644,15 +665,113 @@ function canonicalLink(raw) {
   const url=sourceUrl(raw);
   return url ? url.host.replace(/^www\./,'')+url.pathname.replace(/\/+$/,'')+url.search : '';
 }
+function companyTerm(name) {
+  const parts=String(name||'').trim().split(/[\s,]+/);
+  while (parts.length>1 && /^(ag|nv|inc|ltd|plc|corp|se)$/i.test(parts.at(-1).replace(/\./g,''))) parts.pop();
+  return parts.join(' ');
+}
+
+function stemToken(word) {
+  if (word.length<4 || !/^[a-z]+$/.test(word)) return word;
+  let root=word.replace(/ies$/,'y').replace(/(ss|sh|ch|x|z)es$/,'$1').replace(/([^sui])s$/,'$1');
+  root=root.replace(/(.{3,})ly$/,'$1');
+  if (/(ing|ed)$/.test(root)) root=root.replace(/(.{3,}?)(ing|ed)$/,'$1').replace(/([bdglmnprt])\1$/,'$1');
+  root=root.replace(/(.{3,}?)(ment|tion)$/,'$1').replace(/(.{3,})e$/,'$1');
+  return root.length>=3?root:word;
+}
+
+function matchTokens(text) {
+  const raw=String(text||'').toLowerCase().replace(/[’']s\b/g,'').replace(/[’']/g,'');
+  return Array.from(raw.matchAll(/[\p{L}\p{N}]+/gu),m=>({
+    word:m[0],stem:stemToken(m[0]),hyphen:/[-‐‑]/.test(raw[m.index+m[0].length]||'')
+  }));
+}
+
+// Normalized edit similarity >= .80. Stop as soon as the edit budget is exceeded.
+function nearToken(a,b) {
+  const limit=Math.floor(Math.max(a.length,b.length)/5);
+  if (Math.min(a.length,b.length)<5 || Math.abs(a.length-b.length)>limit ||
+      Math.max(a.length,b.length)>80 || /\d/.test(a+b)) return false;
+  // At most one disjoint pair can be broken per edit.
+  if (a.length>=2*(limit+1)) {
+    let pair=false;
+    for (let i=0;i<=limit;i++) {
+      if (b.includes(a.slice(i*2,i*2+2))) { pair=true; break; }
+    }
+    if (!pair) return false;
+  }
+  const row=Array.from({length:b.length+1},(_,i)=>i);
+  for (let i=1;i<=a.length;i++) {
+    let prev=row[0],best=i;
+    row[0]=i;
+    for (let j=1;j<=b.length;j++) {
+      const old=row[j];
+      row[j]=Math.min(row[j]+1,row[j-1]+1,prev+Number(a[i-1]!==b[j-1]));
+      prev=old;
+      best=Math.min(best,row[j]);
+    }
+    if (best>limit) return false;
+  }
+  return row[b.length]<=limit;
+}
+
+function matchAt(source,start,term) {
+  const n=term.length;
+  if (!n) return;
+  if (n===1) {
+    const token=source[start],target=term[0];
+    if (token.word===target.word) return {kind:'exact',positions:[start]};
+    if (token.stem===target.stem) return {kind:'stem',positions:[start]};
+    if (token.hyphen && source[start+1]) {
+      const joined=token.word+source[start+1].word;
+      if (stemToken(joined)===target.stem || nearToken(joined,target.word)) return {kind:'fuzzy',positions:[start,start+1]};
+    }
+    if (nearToken(token.word,target.word)) return {kind:'fuzzy',positions:[start]};
+    return;
+  }
+  if (n===2 && term[0].hyphen && source[start].word===term[0].word+term[1].word)
+    return {kind:'fuzzy',positions:[start]};
+  if (!term.some(t=>t.stem===source[start].stem)) return;
+  if (term.every((t,j)=>source[start+j]?.stem===t.stem)) {
+    return {kind:term.every((t,j)=>source[start+j].word===t.word)?'exact':'stem',
+      positions:term.map((_,j)=>start+j)};
+  }
+  const remaining=term.map(t=>t.stem),positions=[];
+  for (let j=start;j<Math.min(start+8,source.length);j++) {
+    const k=remaining.indexOf(source[j].stem);
+    if (k<0) continue;
+    remaining.splice(k,1);
+    positions.push(j);
+    if (!remaining.length) break;
+  }
+  if (positions.length*4>=3*n) return {kind:'window',positions};
+}
+
+function textMatch(text,name) {
+  const target=matchTokens(name);
+  if (!target.length) return;
+  const normalized=normalizeText(String(text||''));
+  if (normalized.includes(' '+target.map(t=>t.word).join(' ')+' ')) return 'exact';
+  let best;
+  for (const line of String(text||'').split(/[!?;\n]|\.(?=\s)/)) {
+    const source=matchTokens(line);
+    for (let i=0;i<source.length;i++) {
+      const kind=matchAt(source,i,target)?.kind;
+      if (kind==='exact') return kind;
+      if (kind && (!best || kind==='stem')) best=kind;
+    }
+  }
+  return best;
+}
+
 function mentions(text,name) {
-  const token=normalizeText(name || '').trim();
-  return Boolean(token) && normalizeText(text).includes(' '+token+' ');
+  return Boolean(textMatch(text,name));
 }
 function directMatch(item,text) {
-  if (mentions(text,item.name)) return true;
+  if (mentions(text,companyTerm(item.name))) return true;
   const ticker=item.ticker;
   if (!ticker) return false;
-  return ticker.length>2 ? mentions(text,ticker) : text.split(/[^\p{L}\p{N}]+/u).includes(ticker);
+  return ticker.length>2 ? normalizeText(text).includes(normalizeText(ticker)) : text.split(/[^\p{L}\p{N}]+/u).includes(ticker);
 }
 function anchorScore(item,title,snippet='',entities=[]) {
   if (directMatch(item,title)) return 1;
@@ -805,7 +924,8 @@ function uniqueSignals(item,events,entities=[]) {
     const url=canonicalLink(event.link);
     if (!url || blockedArticle(event.link)) continue;
     const filing=filingSignal(event);
-    const relevance=filing ? 1 : anchorScore(item,event.title||'',event.snippet||'',entities);
+    const relevance=filing ? 1 : anchorScore(item,event.title||'',event.snippet||'',entities) ||
+      (event.body_text && directMatch(item,event.body_text) ? .8 : 0);
     if (!relevance) continue;
     const copy={...event,relevance};
     if (event.alsoReported) copy.alsoReported=[...event.alsoReported];
@@ -839,7 +959,14 @@ function uniqueSignals(item,events,entities=[]) {
     }
     kept.push(c);
   }
-  return kept.map(c=>c.event);
+  const company=companyTerm(item.name);
+  return kept.map(({event,filing})=>{
+    if (!filing) {
+      const kind=textMatch(event.title,company) || textMatch(event.snippet,company) || textMatch(event.body_text,company);
+      if (kind) event.companyMatch=company+' ['+kind+']';
+    }
+    return event;
+  });
 }
 function rankedSignals(item,index=scoreIndex()) {
   const all=item.liveResults || [];
@@ -880,7 +1007,8 @@ function discoveryIndex(item, events, headlines, selected) {
     for (const t of selected) {
       for (const w of t.words || []) {
         if (terms.length>=24) break;
-        if (w.enabled && w.term.length>=5 && body.includes(normalizeText(w.term)) &&
+        if (w.enabled && w.term.length>=5 && (body.includes(normalizeText(w.term)) ||
+          e.factors?.some(f=>f.type==='Word' && f.label.split(' · ')[0]===w.term)) &&
           !terms.some(v=>v.toLowerCase()===w.term.toLowerCase())) terms.push(w.term);
       }
     }
@@ -1036,6 +1164,8 @@ function renderSources(item,signals) {
   byId('signalList').replaceChildren(...signals.map(s => {
     const row = element('li','');
     row.append(evidenceLink(s), freshnessBadge(s));
+    const reasons=matchReasons(s);
+    if (reasons) row.append(element('small',reasons));
     return row;
   }));
   const list=byId('sources');
@@ -1061,8 +1191,13 @@ function factorsFor(signal) {
     label:m[1],value:Number(m[2]),type:m[1].includes('×') || /[↑↓]/.test(m[1]) || signal.qualitative==null ? 'Metric' : 'Word'
   }));
 }
+function matchReasons(signal) {
+  const reasons=new Set(factorsFor(signal).filter(f=>f.kind).map(f=>f.label+' ['+f.kind+']'));
+  if (signal.companyMatch) reasons.add('Company: '+signal.companyMatch);
+  return [...reasons].join(', ');
+}
 function factors(hits,metrics) {
-  return [...hits.map(w=>({type:'Word',label:w.term,value:w.weight})),
+  return [...hits.map(w=>({type:'Word',label:w.term,value:w.weight,kind:w.kind})),
     ...metrics.map(m=>({type:'Metric',label:m.term,value:m.value}))];
 }
 function signed(n) { return (n>0?'+':'')+Number(n.toFixed(4)); }
@@ -1112,7 +1247,7 @@ byId('dismiss').onclick = () => {
   document.querySelector('#tree [aria-pressed=true]')?.setAttribute('aria-pressed', 'false');
 };
 
-function renderDetail(item) {
+function renderDetail(item,view=null) {
   scoreTime = Date.now();
   treePeriod.selectedIndex = period.selectedIndex;
   inspector.hidden = true;
@@ -1134,7 +1269,7 @@ function renderDetail(item) {
   const change = currentChange(item);
   const direction = change > 0 ? 'Up' : change < 0 ? 'Down' : 'Flat';
   byId('detailName').textContent = item.name;
-  byId('monogram').textContent = item.ticker || item.name.slice(0, 2).toUpperCase();
+  byId('monogram').textContent = badgeSymbol(item);
   byId('quote').textContent = quoteLabel(item);
   byId('stats').textContent = sourceCount(item) + ' configured feeds · ' + (nodes.length - 1) + ' connected entities · Depth ' + depthValue;
   byId('score').replaceChildren(element('strong', nodes[0].score ?? '—', ratingFor(nodes[0].score)), element('span', ' / 100 '),
@@ -1144,7 +1279,7 @@ function renderDetail(item) {
   byId('emptyTree').hidden=!empty;
   tree.hidden=empty;
   canvas.querySelector('.zoom-tools').hidden=empty;
-  if (!empty) drawTree(nodes[0],item);
+  if (!empty) drawTree(nodes[0],item,view);
   else { cancelAnimationFrame(animation); scene=null; scenes=null; }
   inspector.hidden = true;
   renderSources(item,nodes[0].signals);
@@ -1159,6 +1294,7 @@ function renderDetail(item) {
     const saved = saveDepth(item.id);
     if (saved) sweep(saved);
   };
+  if (liveTree?.id===item.id) liveTree.resume();
 }
 
 function linkedTicker(links) {
@@ -1181,6 +1317,8 @@ function linkedTicker(links) {
 
 async function resolveTicker(item, signal) {
   if (item.ticker) return item.ticker;
+  const known=samples.find(c=>c.name.toLowerCase()===item.name.toLowerCase());
+  if (known) return known.ticker;
   const linked = linkedTicker(item.links || []);
   try {
     const response = await fetch(API_BASE + '/ticker?name=' + encodeURIComponent(item.name), {
@@ -1197,28 +1335,82 @@ async function refreshQuote(item) {
   quoteRequest = new AbortController();
   const {signal} = quoteRequest;
   const ticker = await resolveTicker(item, signal);
-  const quote = await fetchQuote({ticker}, signal);
+  const quote = await fetchQuote({...item,ticker}, signal,Boolean(item.ticker));
   if (signal.aborted || activeSweep === item.id || !companies.includes(item)) return;
   const updated = {...item, ...quote};
   persist(companies.map(entry => entry === item ? updated : entry));
   if (location.hash === '#company/' + encodeURIComponent(item.id)) {
     byId('quote').textContent = quoteLabel(updated);
+    byId('monogram').textContent = badgeSymbol(updated);
   } else if (location.hash === '#table') renderTable();
 }
 
-async function fetchQuote(item, signal) {
+async function fetchQuote(item, signal,allowFallback) {
   if (item.ticker) {
     try {
       const response = await fetch(API_BASE + '/quote?ticker=' + encodeURIComponent(item.ticker), {
         signal: AbortSignal.any([requestTimeout(4000), signal]), cache: 'no-store'
       });
       if (response.ok) {
-        const { price } = await response.json();
-        if (Number.isFinite(price) && price > 0) return { price, quoted: true };
+        const { price,currency='USD' } = await response.json();
+        if (Number.isFinite(price) && price > 0) return { price,currency,quoteSymbol:item.ticker,quoted:true };
       }
     } catch { /* No verified quote available. */ }
+    if (allowFallback && !signal.aborted) {
+      const ticker=await resolveTicker({...item,ticker:''},signal);
+      if (ticker && ticker!==item.ticker && !signal.aborted) return fetchQuote({...item,ticker},signal,false);
+    }
   }
-  return { price: null, quoted: false };
+  return { price:null,currency:null,quoteSymbol:null,quoted:false };
+}
+
+// Keep partial evidence out of the company's saved snapshot and AI review.
+function startLiveTree(item,signal) {
+  const events=new Set();
+  let timer,dirty=false,shown=false,manual=false,closed=false;
+  const visible=()=>location.hash==='#company/'+encodeURIComponent(item.id);
+  function schedule() {
+    if (!timer && !closed && !signal.aborted && visible()) timer=setTimeout(refresh,shown?450:60);
+  }
+  function refresh() {
+    timer=null;
+    if (closed || signal.aborted || !visible() || !dirty) return;
+    if (drag || !inspector.hidden) { schedule(); return; }
+    dirty=false;
+    const candidates=[...events].filter(e=>Number.isFinite(e.direction) && !e.info && freshness(e,scoreIndex())>=.05);
+    const liveResults=uniqueSignals(item,candidates,confirmedEntities(item,candidates));
+    const preview={...item,liveResults,scoreVersion:5};
+    const root=buildTree(preview,false)[0];
+    const empty=!Number.isFinite(root.score);
+    byId('scoreMode').textContent='Live sweep · '+root.signals.length+' active signals · Provisional score';
+    byId('score').replaceChildren(element('strong',root.score??'—',ratingFor(root.score)),element('span',' / 100'));
+    byId('aiComparison').hidden=true;
+    byId('emptyTree').textContent='Waiting for the first scored signal…';
+    byId('emptyTree').hidden=!empty;
+    tree.hidden=empty;
+    canvas.querySelector('.zoom-tools').hidden=empty;
+    if (empty) return;
+    const nodes=scoredBranches(root);
+    byId('stats').textContent=sourceCount(item)+' configured feeds · '+(nodes.length-1)+' connected entities · Depth '+(item.depth??2);
+    drawTree(root,preview,{manual:manual && shown,shown});
+    shown=true;
+  }
+  return {
+    id:item.id,
+    add(batch) {
+      if (closed || signal.aborted) return;
+      for (const event of batch) events.add(event);
+      dirty=true;
+      schedule();
+    },
+    resume() { shown=manual=false; dirty=true; schedule(); },
+    interact() { if (visible() && shown) manual=true; },
+    finish() {
+      closed=true;
+      clearTimeout(timer);
+      return {manual:manual && shown,shown};
+    }
+  };
 }
 
 async function sweep(item) {
@@ -1242,11 +1434,13 @@ async function sweep(item) {
     stage.textContent='Looking up the company…';
     ticker = await resolveTicker(item, signal);
     target = {...item,ticker};
-    const quote = fetchQuote(target, signal);
+    liveTree=startLiveTree(target,signal);
+    liveTree.resume();
+    const quote = fetchQuote(target, signal,Boolean(item.ticker));
     stage.textContent='Checking sources…';
     const checks = checkSources(target, update => {
       stage.textContent=update.stage;
-    },signal).catch(()=>null);
+    },signal,liveTree.add).catch(()=>null);
     [result, sourceChecks] = await Promise.all([quote, checks]);
   }
   bar.value=signal.aborted || !sourceChecks ? 0 : 100;
@@ -1290,13 +1484,16 @@ async function sweep(item) {
     const completed=companies.find(c=>c.id===item.id);
     if (completed && !completed.cached) reviewUI.submit(completed,reviewConsent);
   }
+  const view=liveTree?.finish();
+  liveTree=null;
   activeSweep = null;
   sweepDepth.disabled = false;
   const openItem = companies.find(entry => location.hash === '#company/' + encodeURIComponent(entry.id));
   if (openItem) renderDetailKit(openItem);
   run.disabled = false;
   if (location.hash === '#company/' + encodeURIComponent(item.id) && current) {
-    renderDetail(companies.find(entry => entry.id === item.id));
+    const saved=companies.find(entry => entry.id === item.id);
+    renderDetail(saved,message.startsWith('Complete') && !saved.cached ? view : null);
     byId('progress').hidden = false;
     stage.textContent = message;
   } else if (location.hash === '#table') renderTable();
@@ -1347,6 +1544,12 @@ let pendingFrame = 0;
 const visibleCards = new Map();
 const wires = document.createElementNS(svgNS, 'svg');
 wires.setAttribute('aria-hidden', 'true');
+const branches=document.createElementNS(svgNS,'path');
+const tips=document.createElementNS(svgNS,'path');
+tips.setAttribute('stroke','#82e5bc');
+tips.setAttribute('stroke-linecap','round');
+tips.setAttribute('stroke-width','4');
+wires.append(branches,tips);
 tree.replaceChildren(wires);
 
 function layoutTree(root, grouped) {
@@ -1376,14 +1579,59 @@ function layoutTree(root, grouped) {
     totalHeight: row * spacing - (grouped ? 22 : 12) };
 }
 
-function drawTree(root, item) {
+const unit=t=>Math.max(0,Math.min(1,t));
+const easeOut=t=>1-(1-unit(t))**3;
+const mix=(a,b,t)=>a+(b-a)*t;
+function prepareGrowth(layout,previous,now) {
+  const prior=previous?.growth?.boxes;
+  const motion=layout.growth={boxes:new Map(),start:now,end:now+380};
+  for (const column of layout.columns) {
+    for (const [index,box] of column.entries()) {
+      const {parent,node}=box;
+      const key=JSON.stringify([node.type,node.url||node.name,node.factor?.label]);
+      box.key=(parent?.key||'')+key;
+      const old=prior?.get(box.key);
+      box.fromY=old?.displayY ?? old?.y ?? box.y;
+      box.displayY=box.fromY;
+      // Carry unfinished growth through overlapping batches instead of restarting it.
+      const delay=parent ? Math.min(1050,Math.max(0,parent.born-now+(parent.parent?245:110))) : 0;
+      box.born=old?.born ?? now+delay+(parent?Math.min(80,index*10):0);
+      motion.end=Math.max(motion.end,box.born+400);
+      motion.boxes.set(box.key,box);
+    }
+  }
+}
+
+// Trace a prefix of the final Bezier so its tip follows the same curve throughout.
+function branchPath(x,y,endX,endY,t,tips) {
+  const mid=(x+endX)/2;
+  if (t>=1) return ['M',x,y,'C',mid,y,mid,endY,endX,endY].join(' ');
+  const ax=mix(x,mid,t),bx=mix(ax,mid,t),by=mix(y,endY,t*t);
+  const tipX=mix(bx,mix(mid,mix(mid,endX,t),t),t);
+  const tipY=mix(y,endY,t*t*(3-2*t));
+  tips.push('M'+tipX+' '+tipY+'h0.01');
+  return ['M',x,y,'C',ax,y,bx,by,tipX,tipY].join(' ');
+}
+
+function drawTree(root, item,view=null) {
   cancelAnimationFrame(animation);
+  const previous=view?.shown && scenes?.item.id===item.id ? scene : null;
+  const start={scale,offsetX,offsetY};
   scenes = {
     item,
     overview: layoutTree(root, true),
     detail: layoutTree(root, false)
   };
-  fitTree();
+  const layout=view && !(view.manual && scene?.grouped)?scenes.detail:scenes.overview;
+  if (view?.manual && scene) paint(layout);
+  else fitTree(layout);
+  if (view && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    prepareGrowth(layout,previous,performance.now());
+    if (previous && !view.manual) {
+      layout.growth.camera={start,end:{scale,offsetX,offsetY}};
+      ({scale,offsetX,offsetY}=start);
+    }
+  }
 }
 
 function makeCard(box) {
@@ -1409,9 +1657,21 @@ function makeCard(box) {
   return button;
 }
 
-function renderViewport() {
+function renderViewport(now=performance.now()) {
   pendingFrame = 0;
   if (!scene || !canvas.clientWidth) return;
+  const motion=scene.growth;
+  const moving=motion && !motion.finished;
+  const progress=moving?easeOut((now-motion.start)/380):1;
+  if (moving && motion.camera) {
+    const {start,end}=motion.camera;
+    scale=mix(start.scale,end.scale,progress);
+    offsetX=mix(start.offsetX,end.offsetX,progress);
+    offsetY=mix(start.offsetY,end.offsetY,progress);
+  }
+  if (moving) {
+    for (const box of motion.boxes.values()) box.displayY=mix(box.fromY,box.y,progress);
+  }
   const size = cardScale(scale);
   const ratio = spacingScale(scale);
   const left = -offsetX / scale - 300;
@@ -1420,15 +1680,19 @@ function renderViewport() {
   const bottom = top + canvas.clientHeight / scale + 320;
   const keep = new Set();
   const paths = [];
+  const growingTips=[];
   const first = Math.max(0, Math.floor(left / scene.stride));
   const last = Math.min(scene.columns.length - 1, Math.ceil(right / scene.stride));
   for (let i = first; i <= last; i++) {
     for (const box of scene.columns[i]) {
-      const { x, y, parent } = box;
-      if (parent && Math.max(parent.y,y) >= top && Math.min(parent.y,y) <= bottom) {
+      const { x, parent } = box;
+      const y=box.displayY??box.y;
+      const parentY=parent?.displayY??parent?.y;
+      const age=moving?now-box.born:Infinity;
+      if (age<0) continue;
+      if (parent && Math.max(parentY,y) >= top && Math.min(parentY,y) <= bottom) {
         const start = parent.x * ratio + scene.width;
-        const mid = (start + x * ratio) / 2;
-        paths.push(['M', start, parent.y * ratio, 'C', mid, parent.y * ratio, mid, y * ratio, x * ratio, y * ratio].join(' '));
+        paths.push(branchPath(start,parentY*ratio,x*ratio,y*ratio,easeOut(age/245),growingTips));
       }
       if (y < top || y > bottom) continue;
       keep.add(box);
@@ -1438,6 +1702,14 @@ function renderViewport() {
         visibleCards.set(box, card);
       }
       const card = visibleCards.get(box);
+      if (motion && !motion.finished) {
+        const reveal=easeOut((age-(parent?165:0))/220);
+        card.style.opacity=reveal;
+        card.style.transformOrigin='left center';
+        card.style.transform=reveal<1?'scale('+(0.78+.22*reveal)+')':'';
+        card.style.pointerEvents=reveal<.5?'none':'';
+        card.lastElementChild.style.opacity=unit((age-(parent?245:65))/145);
+      }
       card.style.left = x * ratio + "px";
       card.style.top = y * ratio - scene.height / 2 + "px";
     }
@@ -1447,8 +1719,12 @@ function renderViewport() {
     card.remove();
     visibleCards.delete(box);
   }
-  if (!wires.firstChild) wires.append(document.createElementNS(svgNS, 'path'));
-  wires.firstChild.setAttribute('d', paths.join(' '));
+  branches.setAttribute('d', paths.join(' '));
+  tips.setAttribute('d',growingTips.join(' '));
+  if (moving) {
+    motion.finished=now>=motion.end;
+    if (!motion.finished) pendingFrame=requestAnimationFrame(renderViewport);
+  }
   tree.style.transform = 'translate3d(' + offsetX + 'px,' + offsetY + 'px,0) scale(' + size + ')';
   byId('zoomValue').textContent = Number((scale * 100).toFixed(scale < .1 ? 2 : 0)) + '%';
 }
@@ -1468,6 +1744,7 @@ function minimumZoom(layout) {
 }
 function fitTree(layout = scenes?.overview) {
   if (!layout || !canvas.clientWidth) return;
+  if (layout.growth) layout.growth.camera=null;
   cancelAnimationFrame(animation);
   scale = Math.min(1, (canvas.clientWidth-44)/(layout.totalWidth+50),
     (canvas.clientHeight-100)/(layout.totalHeight+30));
@@ -1479,6 +1756,8 @@ function fitTree(layout = scenes?.overview) {
 
 function zoom(factor, x = canvas.clientWidth / 2, y = canvas.clientHeight / 2) {
   if (!scene) return;
+  if (scene.growth) scene.growth.camera=null;
+  liveTree?.interact();
   cancelAnimationFrame(animation);
   const next = Math.min(10, Math.max(minimumZoom(scene), scale * factor));
   const ratio = next / scale;
@@ -1489,6 +1768,7 @@ function zoom(factor, x = canvas.clientWidth / 2, y = canvas.clientHeight / 2) {
 }
 
 function expandCluster(box) {
+  liveTree?.interact();
   cancelAnimationFrame(animation);
   const target = scenes.detail.columns[1].find(entry => entry.node === box.node);
   const startX = offsetX + box.x * scale + scene.width * cardScale(scale) / 2;
@@ -1507,8 +1787,8 @@ function expandCluster(box) {
   animation = requestAnimationFrame(frame);
 }
 
-byId('fit').onclick = () => fitTree(scene);
-byId('collapse').onclick = () => fitTree();
+byId('fit').onclick = () => { liveTree?.interact(); fitTree(scene); };
+byId('collapse').onclick = () => { liveTree?.interact(); fitTree(); };
 byId('plus').onclick = () => zoom(1.5);
 byId('minus').onclick = () => zoom(1 / 1.5);
 new ResizeObserver(() => {
@@ -1528,6 +1808,8 @@ canvas.onmousedown = canvas.onauxclick = event => {
 canvas.onpointerdown = event => {
   if (!scene || drag || event.button > 1 || event.target.closest('.zoom-tools')) return;
   if (event.button === 0 && event.target.closest('.node')) return;
+  liveTree?.interact();
+  if (scene.growth) scene.growth.camera=null;
   cancelAnimationFrame(animation);
   event.preventDefault();
   canvas.setPointerCapture(event.pointerId);
@@ -1706,7 +1988,7 @@ function articleExcerpt(title,content,publisher) {
   return excerpt.slice(0,420);
 }
 
-async function readArticles(item,results,selected,readPages,priorLimits,signal,onProgress,errors) {
+async function readArticles(item,results,selected,readPages,priorLimits,signal,onProgress,errors,onSignals) {
   const pending=new Map();
   for (const result of results) {
     const tool=selected.find(t=>t.id===result.id);
@@ -1727,7 +2009,11 @@ async function readArticles(item,results,selected,readPages,priorLimits,signal,o
     signal?.throwIfAborted();
     onProgress?.({stage:(publisherLookup?'Matching publisher headlines':'Reading article bodies')+' · '+tasks.length+' links'});
     await readCustomSites({...item,depth:1,articleBatch:true,priorLimits,publisherLookup},tasks,msg=>{
-      if (msg.type==='page' && msg.body_text) readPages.set(jobs[Number(msg.toolId)],msg);
+      if (msg.type==='page' && msg.body_text) {
+        const key=jobs[Number(msg.toolId)];
+        readPages.set(key,msg);
+        scoreArticle(key);
+      }
       if (msg.type==='destination') destinations.set(msg.index,msg.url);
       if (msg.type==='done') { pages+=msg.pages||0; priorLimits=msg.limits||priorLimits; }
       if (msg.type==='error' && msg.message) errors.push(msg.message);
@@ -1738,6 +2024,7 @@ async function readArticles(item,results,selected,readPages,priorLimits,signal,o
   // Only use a publisher link when its anchor or slug matches the article.
   const publishers=new Map(),lookup={};
   jobs.forEach((k,i)=>{
+    if (!pending.has(k)) return;
     const e=pending.get(k)[0].event;
     const publisher=sourceUrl(e.publisherUrl);
     if (readPages.has(k) || !publisher || sourceUrl(e.link)?.hostname!=='news.google.com') return;
@@ -1747,7 +2034,13 @@ async function readArticles(item,results,selected,readPages,priorLimits,signal,o
   });
   await batch([...publishers].map(([url,toolId])=>({toolId,urls:[url]})),lookup);
   await batch([...destinations].map(([toolId,url])=>({toolId,urls:[url]})));
-  for (const [key,entries] of pending) {
+  for (const key of pending.keys()) scoreArticle(key);
+  return pages;
+
+  function scoreArticle(key) {
+    const entries=pending.get(key);
+    if (!entries) return;
+    pending.delete(key);
     const page=readPages.get(key);
     for (const {event,tool} of entries) {
       const body=articleText(page?.body_text);
@@ -1766,11 +2059,11 @@ async function readArticles(item,results,selected,readPages,priorLimits,signal,o
       Object.assign(event,{direction,qualitative,quantitative,info:direction==null,factors:factors(hits,metrics),
         term:[...hits,...metrics].map(h=>h.term+' ('+(h.weight??h.value)+')').join(', ')});
     }
+    onSignals?.(entries.map(entry=>entry.event));
   }
-  return pages;
 }
 
-async function readCustomSites(item, tasks, onEvent, selected, signal) {
+async function readCustomSites(item, tasks, onEvent, selected, signal,onSignals) {
   const map = new Map();
   const entities = new Set();
   if (!tasks.length) return map;
@@ -1827,7 +2120,8 @@ async function readCustomSites(item, tasks, onEvent, selected, signal) {
           const hop=msg.hop || 1;
           const doc={title:msg.title||'',snippet,hop};
           if(hop===1) for(const entity of confirmedEntities(item,[doc])) entities.add(entity);
-          if (blockedArticle(msg.url) || !anchorScore(item,doc.title,snippet,entities)) continue;
+          if (blockedArticle(msg.url) || !(anchorScore(item,doc.title,snippet,entities) ||
+            (msg.body_text && directMatch(item,msg.body_text)))) continue;
           const body = [doc.title,msg.body_text || (msg.kind==='headline'?snippet:text)].join('. ');
           const hits = headlineHits(body.replace(/\b(?:revenue|free cash flow|gdp) growth\b/gi,''),tool.words);
           const records = msg.data ? feedRecords(JSON.stringify(msg.data)) : [{text:body}];
@@ -1851,6 +2145,7 @@ async function readCustomSites(item, tasks, onEvent, selected, signal) {
             direction,qualitative,quantitative,intensity:.5,credibility:tool.credibility,
             info: direction == null
           });
+          onSignals?.([entry.events.at(-1)]);
         } else if (msg.type === 'error' && msg.toolId) {
           const entry = ensure(msg.toolId);
           entry.failures++;
@@ -1870,7 +2165,7 @@ function sweepBudget(level,selected,links) {
   const urls=selected.flatMap(t=>t.urls);
   return {pages:links || urls.some(u=>!isFeed(u)) ? 4*extra : 0, news:extra && (links || urls.length) ? 2*(extra+1) : 0};
 }
-async function checkSources(item, onProgress, signal) {
+async function checkSources(item, onProgress, signal,onSignals) {
   signal?.throwIfAborted();
   const requestErrors=[];
   scoreTime=Date.now();
@@ -1943,7 +2238,7 @@ async function checkSources(item, onProgress, signal) {
       stage = message.message;
       report();
     }
-      }, owners, signal);
+      }, owners, signal,onSignals);
       for (const [key,entry] of part) {
         const owner = owners[Number(key)];
         const id = owner.id;
@@ -1965,6 +2260,7 @@ async function checkSources(item, onProgress, signal) {
   const results = await Promise.all(selected.map(async tool => {
     const urls=tool.urls.filter(isFeed);
     const result=await runTool({...tool,urls},item,'',signal,[],queue.read);
+    onSignals?.(result.events);
     specialDone+=urls.length;
     report();
     return result;
@@ -2026,7 +2322,9 @@ async function checkSources(item, onProgress, signal) {
       searched.push(term);
       for (const article of extra.headlines) queue.read(article,entities);
       headlines.unshift(...extra.headlines.slice(0,15));
-      for (const e of extra.events) target.events.push({...e,followup:term});
+      const incoming=extra.events.map(e=>({...e,followup:term}));
+      target.events.push(...incoming);
+      onSignals?.(incoming);
     }
   }
   if (news && budget.news) {
@@ -2046,7 +2344,7 @@ async function checkSources(item, onProgress, signal) {
       target.events.push({...priorEvent,factors:factors(hits,metrics),term,age,direction,qualitative,quantitative,credibility:news.credibility});
     }
   }
-  pages+=await readArticles(item,results,selected,readPages,priorLimits,signal,onProgress,requestErrors);
+  pages+=await readArticles(item,results,selected,readPages,priorLimits,signal,onProgress,requestErrors,onSignals);
   signal?.throwIfAborted();
   const retained=uniqueSignals(item,results.flatMap(r=>r.events),entities);
   for (const r of results) {
@@ -2173,7 +2471,7 @@ function showBreakdown(node) {
   const names=parts.slice().sort((a,b)=>Math.abs(b.value)-Math.abs(a.value)).slice(0,3).map(f=>{
     const label=f.label.split(' · ')[0];
     const pair=label.match(/^(.+?) ([+-]?[\d,.]+) → ([+-]?[\d,.]+)$/);
-    if (!pair) return f.label+' ('+signed(f.value)+')';
+    if (!pair) return f.label+(f.kind?' ['+f.kind+']':'')+' ('+signed(f.value)+')';
     const before=Number(pair[2].replaceAll(',','')), after=Number(pair[3].replaceAll(',',''));
     const change=after-before;
     const unit=/margin change/i.test(pair[1])?' points':'%';
@@ -2204,6 +2502,7 @@ function showBreakdown(node) {
   details.append(element('summary','Score calculation & sources'));
   for (const s of ranked.sort((a,b)=>b.relevance*freshness(b,scoreIndex())-a.relevance*freshness(a,scoreIndex()))) {
     details.append(evidenceLink(s),freshnessBadge(s),corroborationBadge(s),element('p',s.tool+' · '+s.term+' · Direction '+signed(s.direction)+' · Intensity '+s.intensity+' · Credibility '+s.credibility+' · Depth '+s.depth));
+    if (matchReasons(s)) details.append(element('small',matchReasons(s)));
     const more=s!==largest && coverage(s);
     if (more) details.append(more);
   }
@@ -2347,20 +2646,40 @@ function headlineDefaults(words) {
 }
 
 function headlineHits(title, words) {
-  const terms = words.filter(w => w.enabled).map(w => ({
-    ...w, tokens: normalizeText(w.term).trim().split(' ')
-  })).sort((a,b) => b.tokens.length - a.tokens.length);
-  const hits = [];
-  for (const clause of title.toLowerCase().replace(/[’']/g, '').split(/[,;:!?—.]|\b(?:but|while|although|as|yet)\b/)) {
-    const tokens = normalizeText(clause).trim().split(' ');
-    for (let i = 0; i < tokens.length; i++) {
-      const match = terms.find(w => w.tokens.every((t,j) => tokens[i+j] === t));
-      if (!match) continue;
-      const before = tokens.slice(Math.max(0,i-5),i).join(' ');
+  const terms=words.filter(w=>w.enabled).map(w=>({...w,tokens:matchTokens(w.term)})).filter(w=>w.tokens.length);
+  const singles=terms.filter(t=>t.tokens.length===1), phrases=terms.filter(t=>t.tokens.length>1);
+  const singleMatches=new Map();
+  const hits=[];
+  const priority={exact:0,stem:1,window:2,fuzzy:3};
+  for (const clause of title.toLowerCase().split(/[;!?\n]|\.(?=\s)/)) {
+    const source=matchTokens(clause),tokens=source.map(t=>t.word);
+    const candidates=[],used=new Set();
+    for (let i=0;i<source.length;i++) {
+      const token=source[i];
+      if (!singleMatches.has(token.word)) {
+        const options=[];
+        const isolated=[{...token,hyphen:false}];
+        for (const term of singles) {
+          const found=matchAt(isolated,0,term.tokens);
+          if (found) options.push({...term,kind:found.kind});
+        }
+        singleMatches.set(token.word,options);
+      }
+      for (const option of singleMatches.get(token.word)) candidates.push({...option,positions:[i]});
+      for (const term of token.hyphen?terms:phrases) {
+        const found=matchAt(source,i,term.tokens);
+        if (found && (term.tokens.length>1 || found.positions.length>1)) candidates.push({...term,...found});
+      }
+    }
+    candidates.sort((a,b)=>b.positions.length-a.positions.length || priority[a.kind]-priority[b.kind] || a.positions[0]-b.positions[0]);
+    for (const match of candidates) {
+      if (match.positions.some(p=>used.has(p))) continue;
+      const i=match.positions[0],last=match.positions.at(-1);
+      const before = tokens.slice(Math.max(0,i-5),i).join(' ').split(/\b(?:but|while|although|as|yet)\b/).at(-1).trim();
       if (match.term.toLowerCase()==='fine' && /\b(?:doing|just|perfectly|works|working|looks|feeling) $/.test(before+' ')) continue;
-      const after = tokens.slice(i+1,i+4).join(' ');
+      const after = tokens.slice(last+1,last+4).join(' ');
       // "Record" describes magnitude. A loss or slump supplies its own polarity.
-      if (match.tokens.join(' ') === 'record' && !/^(?:sales|revenue|profit|profits|earnings|demand|orders)\b/.test(after)) continue;
+      if (match.tokens.length===1 && match.tokens[0].word==='record' && !/^(?:sales|revenue|profit|profits|earnings|demand|orders)\b/.test(after)) continue;
       const negated = /\b(?:wont|cannot|cant|isnt|doesnt|didnt|hasnt|never|without|no|not|fails? to|failed to)(?: \w+){0,4}$/.test(before)
         && !/\bnot (?:only|just)\b/.test(before);
       const reversed = match.weight > 0 && (/\b(?:ends?|ending|ended|terminates?|loses?|delays?|scraps?|cancels?|halts?)(?: \w+){0,2}$/.test(before)
@@ -2368,7 +2687,8 @@ function headlineHits(title, words) {
       hits.push(negated || reversed
         ? {term:match.term + (negated ? ' · negated' : ' · reversed') + ' from ' + match.weight,weight:-match.weight}
         : {term:match.term,weight:match.weight});
-      i += match.tokens.length - 1;
+      hits.at(-1).kind=match.kind;
+      for (const p of match.positions) used.add(p);
     }
   }
   return hits;
@@ -2472,23 +2792,127 @@ function recordRuns(results, level) {
 }
 
 let draftUrls = [];
+const linkChecks=new Map();
+async function checkSource(url) {
+  if (linkChecks.get(url)?.pending) return;
+  linkChecks.set(url,{pending:true,label:'Checking…'});
+  renderUrls();
+  try {
+    const response=await fetch(API_BASE+'/check-link?url='+encodeURIComponent(url),{
+      cache:'no-store',credentials:'omit',signal:requestTimeout(6500)
+    });
+    if (!response.ok && response.status!==400) throw Error();
+    const result=await response.json();
+    if (typeof result.ok!=='boolean' || typeof result.label!=='string') throw Error();
+    linkChecks.set(url,result);
+  } catch {
+    linkChecks.set(url,{ok:false,label:'Check unavailable'});
+  }
+  if (draftUrls.includes(url)) renderUrls();
+}
+byId('checkLinks').onclick=async()=>{
+  const queue=draftUrls.slice();
+  await Promise.all(Array.from({length:Math.min(4,queue.length)},async()=>{
+    while (queue.length) await checkSource(queue.shift());
+  }));
+};
+let sourceEdit=null;
+function updateSource(url,destination) {
+  const swap=urls=>{
+    const next=urls.filter(u=>u!==url);
+    if (destination && !next.includes(destination)) next.splice(urls.indexOf(url),0,destination);
+    return next;
+  };
+  const saved=tools.find(t=>t.id===editingTool && t.urls.includes(url));
+  if (saved) {
+    const urls=swap(saved.urls);
+    if (!storeTools(tools.map(t=>t===saved?{...t,urls}:t))) return;
+  }
+  sourceEdit=null;
+  draftUrls=swap(draftUrls);
+  toolStatus.textContent=saved?'Source links updated.':'Save the sweeper to keep your changes.';
+  renderUrls();
+  if (destination) checkSource(destination);
+}
 let draftWords = presetWords();
 let draftMetrics = presetMetrics();
 function renderUrls() {
   const list = byId('sourceList');
+  const focused=sourceEdit && list.querySelector('input');
+  const caret=focused && document.activeElement===focused ? [focused.selectionStart,focused.selectionEnd] : null;
   list.replaceChildren();
+  const checks=draftUrls.map(url=>linkChecks.get(url));
+  const busy=checks.some(c=>c?.pending);
+  byId('checkLinks').disabled=busy || !draftUrls.length;
+  const checked=checks.filter(c=>c && !c.pending);
+  byId('linkSummary').textContent=busy?'Checking links…':checked.length?
+    checked.filter(c=>c.ok).length+' valid · '+checked.filter(c=>!c.ok).length+' to review':'';
   draftUrls.forEach((url, index) => {
-    const li = element('li', url);
-    const remove = element('button', '×', 'remove');
-    remove.type = 'button';
-    remove.setAttribute('aria-label', 'Remove ' + url);
-    remove.onclick = () => {
-      draftUrls.splice(index, 1);
-      renderUrls();
-    };
-    li.append(remove);
+    const li = element('li','');
+    const result=checks[index];
+    const failed=result && !result.pending && !result.ok;
+    const label=result?.ok?(result.redirected?'Redirected':'OK')+' ('+result.status+')':
+      result?.status===404?'Dead (404)':result?.label||'Unchecked';
+    const warning=[401,403,408,429,504].includes(result?.status) || ['Timed out','Check unavailable'].includes(label);
+    const tone=!result?'':result.ok?'Good':warning || result.pending?'Mixed':'Bad';
+    function action(text,handler) {
+      const button=element('button',text);
+      if (text==='Update URL') button.className='replace-link';
+      button.type='button';
+      button.onclick=handler;
+      button.setAttribute('aria-label',text+' '+url);
+      li.append(button);
+    }
+    if (sourceEdit?.url===url) {
+      const input=element('input','');
+      input.type='text';
+      input.inputMode='url';
+      input.value=sourceEdit.value;
+      input.setAttribute('aria-label','Edit source URL');
+      input.oninput=()=>{sourceEdit.value=input.value;input.setCustomValidity('');};
+      li.append(input);
+      const save=()=>{
+        const value=input.value.trim();
+        if (!sourceUrl(value)) {
+          input.setCustomValidity('Enter a public HTTP or HTTPS URL.');
+          input.reportValidity();
+          return;
+        }
+        updateSource(url,value);
+      };
+      action('Apply',save);
+      action('Cancel',()=>{sourceEdit=null;renderUrls()});
+      input.onkeydown=e=>{
+        if (e.key==='Enter') { e.preventDefault();save(); }
+        if (e.key==='Escape') { sourceEdit=null;renderUrls(); }
+      };
+    } else {
+      const pill=element('span',label,'link-pill '+tone);
+      pill.title=result?.contentType || label;
+      li.append(element('span',url,'url-text'),pill);
+      if (result?.ok && result.permanent && result.finalUrl!==url && sourceUrl(result.finalUrl)) {
+        action('Update URL',()=>updateSource(url,result.finalUrl));
+      }
+      action('Edit',()=>{
+        sourceEdit={url,value:url};
+        renderUrls();
+        list.querySelector('input').focus();
+      });
+      action('Remove',()=>updateSource(url,null));
+      if (failed) {
+        const reason=result.reason || (result.status?
+          'Site returned '+result.status+(result.status<300?' · '+(result.contentType||'Missing content type'):''):result.label);
+        li.append(element('small',reason));
+      }
+      if (result?.redirected && result.finalUrl) li.append(element('small','Destination · '+result.finalUrl));
+    }
     list.append(li);
   });
+  if (caret) {
+    const input=list.querySelector('input');
+    input?.focus({preventScroll:true});
+    input?.setSelectionRange(...caret);
+  }
 }
 function addSource() {
   const field = byId('endpoint');
@@ -2498,10 +2922,13 @@ function addSource() {
     toolStatus.textContent = 'Enter a valid public HTTP or HTTPS URL.';
     return false;
   }
-  if (!draftUrls.some(link=>canonicalLink(link)===canonicalLink(address.href))) draftUrls.push(address.href);
+  const raw=field.value.trim();
+  const url=raw.match(/^\[[^\]]*\]\((https?:\/\/.+)\)$/i)?.[1] || raw;
+  const existing=draftUrls.find(link=>link===url);
+  if (!existing) draftUrls.push(url);
   field.value = '';
   toolStatus.textContent = '';
-  renderUrls();
+  checkSource(url);
   return true;
 }
 byId('addSource').onclick = addSource;
@@ -2512,6 +2939,7 @@ byId('endpoint').onkeydown = event => {
   }
 };
 function editTool(tool) {
+  sourceEdit=null;
   editingTool = tool?.id ?? null;
   draftUrls = [...(tool?.urls ?? [])];
   draftMetrics = structuredClone(tool?.metrics ?? presetMetrics());

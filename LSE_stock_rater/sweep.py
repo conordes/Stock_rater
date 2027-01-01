@@ -16,6 +16,7 @@ import time
 import os
 import sqlite3
 import threading
+from functools import lru_cache
 from concurrent.futures import ThreadPoolExecutor, Future, wait, FIRST_COMPLETED
 from contextlib import closing
 from datetime import datetime, timezone
@@ -702,21 +703,89 @@ def tokens(text):
     return ' ' + ' '.join(re.findall(r'[^\W_]+', text.casefold())) + ' '
 
 
-def link_score(url, label, targets, entities):
-    anchor = tokens(label)
-    slug = tokens(unquote(urlparse(url).path))
-    direct = max((6 * (name in anchor) + 4 * (name in slug) for name in targets), default=0)
-    related = max((3 * (name in anchor) + 2 * (name in slug) for name in entities), default=0)
+def company_term(name):
+    parts = re.split(r'[\s,]+', (name or '').strip())
+    while len(parts) > 1 and re.fullmatch(r'ag|nv|inc|ltd|plc|corp|se', parts[-1].replace('.', ''), re.I):
+        parts.pop()
+    return ' '.join(parts)
+
+
+@lru_cache(maxsize=8192)
+def stem_token(word):
+    if len(word) < 4 or not re.fullmatch('[a-z]+', word):
+        return word
+    root = re.sub('ies$', 'y', word)
+    root = re.sub(r'(ss|sh|ch|x|z)es$', r'\1', root)
+    root = re.sub(r'([^sui])s$', r'\1', root)
+    root = re.sub(r'(.{3,})ly$', r'\1', root)
+    if root.endswith(('ing','ed')):
+        root = re.sub(r'(.{3,}?)(ing|ed)$', r'\1', root)
+        root = re.sub(r'([bdglmnprt])\1$', r'\1', root)
+    root = re.sub(r'(.{3,}?)(ment|tion)$', r'\1', root)
+    root = re.sub(r'(.{3,})e$', r'\1', root)
+    return root if len(root) >= 3 else word
+
+
+def match_tokens(text):
+    clean = re.sub(r"[’']s\b", '', text.lower()).replace("'", '').replace('’','')
+    return re.findall(r'[^\W_]+', clean)
+
+
+@lru_cache(maxsize=8192)
+def near_token(a,b):
+    limit = max(len(a),len(b)) // 5
+    if (min(len(a),len(b)) < 5 or abs(len(a)-len(b)) > limit or
+            max(len(a),len(b)) > 80 or any(c.isdigit() for c in a+b)):
+        return False
+    row = list(range(len(b)+1))
+    for i,x in enumerate(a,1):
+        prev, row[0] = row[0], i
+        for j,y in enumerate(b,1):
+            prev, row[j] = row[j], min(row[j]+1,row[j-1]+1,prev+(x!=y))
+        if min(row)>limit:
+            return False
+    return row[-1]<=limit
+
+
+def entity_match(source, name):
+    target = match_tokens(name)
+    if not target:
+        return False
+    stems = [stem_token(t) for t in target]
+    if len(target)==1:
+        return any(stem_token(t)==stems[0] or near_token(t,target[0]) for t in source)
+    words = [stem_token(t) for t in source]
+    for i,word in enumerate(words):
+        if word not in stems:
+            continue
+        if words[i:i+len(stems)]==stems:
+            return True
+        remaining = stems.copy()
+        for token in words[i:i+8]:
+            if token in remaining:
+                remaining.remove(token)
+        if 4*len(remaining)<=len(stems):
+            return True
+    return False
+
+
+def link_score(url, label, targets, entities, symbols=()):
+    anchor = match_tokens(label)
+    slug = match_tokens(unquote(urlparse(url).path))
+    direct = max((6 * entity_match(anchor,name) + 4 * entity_match(slug,name) for name in targets), default=0)
+    direct = max(direct, max((6 * (symbol in tokens(label)) + 4 * (symbol in tokens(unquote(urlparse(url).path)))
+                              for symbol in symbols), default=0))
+    related = max((3 * entity_match(anchor,name) + 2 * entity_match(slug,name) for name in entities), default=0)
     return direct + related
 
 
-def first_hop_entities(pages, targets):
+def first_hop_entities(pages, targets, symbols=()):
     for page in pages:
         snippet = page.get('summary') or page.get('text', '')[:350]
         for text in (page.get('title', ''), snippet):
             for match in re.finditer(r'(?i:\b(?:supplier|customer|partner|regulator|partners with|supplied by|supplies to))\s+([A-Z][\w-]{1,31})', text):
-                prefix = tokens(' '.join(text[:match.start()].split()[-5:]))
-                if any(name in prefix for name in targets):
+                prefix = match_tokens(text[:match.start()])[-8:]
+                if any(entity_match(prefix,name) for name in targets) or any(s in tokens(' '.join(prefix)) for s in symbols):
                     yield tokens(match[1])
 
 
@@ -829,7 +898,12 @@ def crawl_levels(payload,pool,guard):
         depth = max(1, min(100, int(payload.get('depth', 2))))
     except (TypeError, ValueError):
         depth = 2
-    targets = {tokens(v) for v in (payload.get('company'), payload.get('ticker')) if isinstance(v,str)}
+    ticker = str(payload.get('ticker') or '').strip().upper()
+    targets = {tokens(company_term(str(payload.get('company') or '')))}
+    symbols = {tokens(ticker)} if ticker else set()
+    # Exchange symbols such as SIE.DE also appear without the venue suffix.
+    if re.fullmatch(r'[A-Z]{3,10}\.[A-Z]{1,3}', ticker):
+        symbols.add(tokens(ticker.split('.')[0]))
     targets.discard('  ')
     entities = {tokens(v) for v in payload.get('entities', []) if isinstance(v,str) and v.strip()}
     history = {key: i for i, key in enumerate(payload.get('visited') or [])}
@@ -898,7 +972,7 @@ def crawl_levels(payload,pool,guard):
                 if canonical_key in frontier:
                     job['owners'].update(frontier[canonical_key]['owners'])
                 if hop == 1:
-                    entities.update(first_hop_entities(pages, targets))
+                    entities.update(first_hop_entities(pages, targets, symbols))
                 elapsed = round(time.perf_counter()-started,3)
                 for tool_id, origin in job['owners'].items():
                     if lookup:
@@ -932,7 +1006,7 @@ def crawl_levels(payload,pool,guard):
             key = link_key(link)
             if key in seen or not guard.allowed(link):
                 continue
-            score = link_score(link,label,targets,entities)
+            score = link_score(link,label,targets,entities,symbols)
             if not score:
                 continue
             entry = following.setdefault(key, dict(url=link, parent=parent, owners={}, score=score))
