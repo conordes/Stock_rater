@@ -1079,6 +1079,41 @@ function historicalOutcomes(history,prices,index,horizon) {
   return [...baselines.values()];
 }
 
+function renderMetrics(root,live=false) {
+  const q=evidenceQuality(root.signals);
+  const value=n=>q.events?n:'—';
+  byId('metricMode').textContent=live?'Live sweep':'Last sweep';
+  const rows=[
+    ['Stock Rater Score',Number.isFinite(root.score)?root.score+'/100':'—'],
+    ['Confidence',value(q.confidence+'%')],
+    ['Independent sources (est.)',q.domains],
+    ['Unique events',q.events],
+    ['Contradictory signals',q.conflicts],
+    ['Full articles successfully read','—'],
+    ['Evidence freshness',value(q.fresh+'%')]
+  ];
+  const coverage=byId('articleCoverage')?.textContent;
+  byId('metricRows').replaceChildren(...rows.map(([label,v],i)=>{
+    const row=element('tr',''),name=element('th',label),cell=element('td',String(v));
+    name.scope='row';
+    if (!i && Number.isFinite(root.score)) cell.replaceChildren(element('strong',v,ratingFor(root.score)));
+    if (i===5) { cell.id='articleCoverage'; cell.textContent=coverage||v; }
+    row.append(name,cell);
+    return row;
+  }));
+}
+function renderArticleFlow(stats,excluded=0) {
+  const total=stats?.total||0;
+  const coverage=byId('articleCoverage');
+  if (coverage) coverage.textContent=total?Math.round(100*stats.full/total)+'%':'—';
+  byId('articleFlow').textContent=total?
+    total+' unique article links · '+stats.full+' full text'+(stats.full===1?'':'s')+' · '+stats.fallback+' headline only · '+
+    (total>stats.full+stats.fallback?(total-stats.full-stats.fallback)+' pending · ':'')+
+    stats.matched+' with weighted matches. '+(stats.filtered!=null?
+      'Across all sources, '+stats.filtered+' scored record'+(stats.filtered===1?'':'s')+' merged or filtered and '+excluded+' stale event'+(excluded===1?'':'s')+' excluded.':
+      'Only relevant, distinct, fresh events reach the tree.'):
+    'Article coverage counts full texts retrieved from news links. Filings and other sources can also contribute events.';
+}
 function renderAnalysis(item,signals) {
   const panel=byId('analysisPanel'), index=scoreIndex();
   panel.hidden=false;
@@ -1441,6 +1476,8 @@ function renderDetail(item,view=null) {
   const depthValue = item.depth ?? 2;
   const {signals,excluded}=nodes[0];
   reviewUI.display(item,nodes[0]);
+  renderMetrics(nodes[0]);
+  renderArticleFlow(item.sourceChecks?.articles,excluded);
   renderAnalysis(item,signals);
   byId('scoreMode').textContent = item.liveResults?.length ?
     (item.cached ? 'Cached evidence · ' : 'Last sweep · ') + signals.length + ' scored signals · ' + new Set(signals.map(e=>e.link)).size + ' source links' :
@@ -1572,6 +1609,7 @@ function startLiveTree(item,signal) {
     byId('scoreMode').textContent='Live sweep · '+root.signals.length+' active signals · Provisional score';
     byId('score').replaceChildren(element('strong',root.score??'—',ratingFor(root.score)),element('span',' / 100'));
     byId('aiComparison').hidden=true;
+    renderMetrics(root,true);
     byId('analysisPanel').hidden=true;
     byId('emptyTree').textContent='Waiting for the first scored signal…';
     byId('emptyTree').hidden=!empty;
@@ -1622,12 +1660,14 @@ async function sweep(item) {
     stage.textContent='Looking up the company…';
     ticker = await resolveTicker(item, signal);
     target = {...item,ticker};
+    renderArticleFlow(null);
     liveTree=startLiveTree(target,signal);
     liveTree.resume();
     const quote = fetchQuote(target, signal,Boolean(item.ticker));
     stage.textContent='Checking sources…';
     const checks = checkSources(target, update => {
       stage.textContent=update.stage;
+      if (update.articles && location.hash==='#company/'+encodeURIComponent(item.id)) renderArticleFlow(update.articles);
     },signal,liveTree.add).catch(()=>null);
     [result, sourceChecks] = await Promise.all([quote, checks]);
   }
@@ -1660,6 +1700,7 @@ async function sweep(item) {
       scores, score: scores[0], lastSweepAt: Date.now(), evidenceAt: cached ? item.evidenceAt : Date.now(),
       previousSweepAt: item.lastSweepAt ?? null, previousScores: previous ?? null, cached
     };
+    if (cached) sourceChecks.articles=item.sourceChecks?.articles;
     if (!cached && liveResults.length) rememberSweep(updated,item);
     message = persist(companies.map(entry => entry === item ? updated : entry))
       ? 'Complete · '+sourceChecks.pages+' pages read · '+sourceChecks.searches+' follow-up searches · ' + (result.quoted ? 'Market quote' : 'Quote unavailable') +
@@ -1741,17 +1782,36 @@ tips.setAttribute('stroke-width','4');
 wires.append(branches,tips);
 tree.replaceChildren(wires);
 
-function layoutTree(root, grouped) {
+function layoutTree(root, grouped, previous=null) {
   const width = grouped ? 232 : 180;
   const height = 44;
   const spacing = 88;
   const stride = width + (grouped ? 110 : 100);
   const columns = [];
   let row = 0;
-  function place(node, parent) {
-    const box = { node, parent, x: node.level * stride, y: 0 };
+  const boxes=new Map();
+  const prior=previous?.boxes;
+  function place(node, parent, key, order) {
+    const box = { node, parent, key, order, x: node.level * stride, y: 0 };
+    boxes.set(key,box);
     box.branch = node.level === 1 ? box : parent?.branch;
-    const children = grouped && parent ? [] : node.children.map(child => place(child, box));
+    // Scores can reorder the input every batch. Keep established siblings in
+    // place and allocate room for new children at the end of their own branch.
+    const occurrences=new Map();
+    const entries=(grouped && parent ? [] : node.children).map(child=>{
+      const identity=child.url
+        ? canonicalLink(child.url)
+        : child.factor
+          ? (child.factor.label || '').split(' · ')[0]
+          : child.name;
+      const id=child.type+':'+identity;
+      const n=occurrences.get(id)||0;
+      occurrences.set(id,n+1);
+      const path=key+id+'#'+n;
+      return {child,path,rank:prior?.get(path)?.order??Infinity};
+    });
+    if (prior) entries.sort((a,b)=>a.rank-b.rank);
+    const children=entries.map(({child,path},i)=>place(child,box,path,i));
     if (children.length) {
       box.y = (children[0].y + children.at(-1).y) / 2;
     } else {
@@ -1762,8 +1822,8 @@ function layoutTree(root, grouped) {
     column.push(box);
     return box;
   }
-  place(root, null);
-  return { grouped, columns, stride, width, height,
+  place(root, null, "root", 0);
+  return { grouped, boxes, columns, stride, width, height,
     totalWidth: (columns.length - 1) * stride + width,
     totalHeight: row * spacing - (grouped ? 22 : 12) };
 }
@@ -1772,19 +1832,26 @@ const unit=t=>Math.max(0,Math.min(1,t));
 const easeOut=t=>1-(1-unit(t))**3;
 const mix=(a,b,t)=>a+(b-a)*t;
 function prepareGrowth(layout,previous,now) {
-  const prior=previous?.growth?.boxes;
+  const prior=previous?.boxes;
   const motion=layout.growth={boxes:new Map(),start:now,end:now+380};
   for (const column of layout.columns) {
     for (const [index,box] of column.entries()) {
-      const {parent,node}=box;
-      const key=JSON.stringify([node.type,node.url||node.name,node.factor?.label]);
-      box.key=(parent?.key||'')+key;
+      const {parent}=box;
       const old=prior?.get(box.key);
       box.fromY=old?.displayY ?? old?.y ?? box.y;
+      box.fromX=old?.displayX ?? old?.x ?? box.x;
       box.displayY=box.fromY;
+      box.displayX=box.fromX;
+      box.growing=!old;
+      if (!old) {
+        box.fromY=parent ? (parent.displayY ?? parent.y) : box.y;
+        box.fromX=parent ? (parent.displayX ?? parent.x) + layout.width : box.x;
+        box.displayY=box.fromY;
+        box.displayX=box.fromX;
+      }
       // Carry unfinished growth through overlapping batches instead of restarting it.
       const delay=parent ? Math.min(1050,Math.max(0,parent.born-now+(parent.parent?245:110))) : 0;
-      box.born=old?.born ?? now+delay+(parent?Math.min(80,index*10):0);
+      box.born=old ? (old.born ?? now-500) : now+delay+(parent?Math.min(80,index*10):0);
       motion.end=Math.max(motion.end,box.born+400);
       motion.boxes.set(box.key,box);
     }
@@ -1808,10 +1875,21 @@ function drawTree(root, item,view=null) {
   const start={scale,offsetX,offsetY};
   scenes = {
     item,
-    overview: layoutTree(root, true),
-    detail: layoutTree(root, false)
+    overview: layoutTree(root, true,previous && scenes.overview),
+    detail: layoutTree(root, false,previous && scenes.detail)
   };
   const layout=view && !(view.manual && scene?.grouped)?scenes.detail:scenes.overview;
+  if (previous && previous.grouped===layout.grouped) {
+    // Rebind surviving DOM nodes, including their inspector handlers. Only
+    // missing or offscreen cards are removed by the viewport pass.
+    for (const [old,card] of [...visibleCards]) {
+      if (previous.boxes.get(old.key)!==old) continue;
+      const next=layout.boxes.get(old.key);
+      if (!next) continue;
+      visibleCards.delete(old);
+      visibleCards.set(next,makeCard(next,card));
+    }
+  }
   if (view?.manual && scene) paint(layout);
   else fitTree(layout);
   if (view && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
@@ -1823,21 +1901,30 @@ function drawTree(root, item,view=null) {
   }
 }
 
-function makeCard(box) {
+function makeCard(box,existing=null) {
   const node = box.node;
   const group = scene.grouped && box.parent && node.size > 1;
   const label = group ? node.name + ' Cluster (' + node.size + ' nodes)' : node.name;
   const score = (group ? 'Avg Score: ' : 'Score: ') + node.score;
-  const button = element('button', '', 'node ' + node.rating);
+  const button = existing || element('button','');
+  button.className='node '+node.rating;
   button.classList.toggle('grouped', Boolean(group));
-  button.style.left = box.x + 'px';
-  button.style.top = (box.y - scene.height / 2) + 'px';
+
   button.dataset.level = node.level;
   button.title = node.url || label;
-  if ((node.url || node.factor) && !group) button.append(element('small', node.type || 'Link'));
-  button.append(element('span', label, 'node-label'), element('span', score, 'node-score'));
+  const subtitle=Boolean((node.url || node.factor) && !group);
+  if (!existing || button.childElementCount!==(subtitle?3:2)) {
+    button.replaceChildren();
+    if (subtitle) button.append(element('small', node.type || 'Link'));
+    button.append(element('span', label, 'node-label'), element('span', score, 'node-score'));
+  } else {
+    const caption=button.lastElementChild.previousElementSibling;
+    if (caption.textContent!==label) caption.textContent=label;
+    if (button.lastElementChild.textContent!==score) button.lastElementChild.textContent=score;
+  }
   button.setAttribute('aria-label', [label, node.type, node.rating, score].join(', '));
   if (group) {
+    button.removeAttribute('aria-pressed');
     button.onclick = () => expandCluster(box);
   } else {
     button.setAttribute('aria-pressed', 'false');
@@ -1859,7 +1946,11 @@ function renderViewport(now=performance.now()) {
     offsetY=mix(start.offsetY,end.offsetY,progress);
   }
   if (moving) {
-    for (const box of motion.boxes.values()) box.displayY=mix(box.fromY,box.y,progress);
+    for (const box of motion.boxes.values()) {
+      const positionProgress=box.growing?easeOut((now-box.born)/380):progress;
+      box.displayX=mix(box.fromX,box.x,positionProgress);
+      box.displayY=mix(box.fromY,box.y,positionProgress);
+    }
   }
   const size = cardScale(scale);
   const ratio = spacingScale(scale);
@@ -1874,13 +1965,14 @@ function renderViewport(now=performance.now()) {
   const last = Math.min(scene.columns.length - 1, Math.ceil(right / scene.stride));
   for (let i = first; i <= last; i++) {
     for (const box of scene.columns[i]) {
-      const { x, parent } = box;
+      const x=box.displayX??box.x;
+      const { parent } = box;
       const y=box.displayY??box.y;
       const parentY=parent?.displayY??parent?.y;
       const age=moving?now-box.born:Infinity;
       if (age<0) continue;
       if (parent && Math.max(parentY,y) >= top && Math.min(parentY,y) <= bottom) {
-        const start = parent.x * ratio + scene.width;
+        const start = (parent.displayX??parent.x) * ratio + scene.width;
         paths.push(branchPath(start,parentY*ratio,x*ratio,y*ratio,easeOut(age/245),growingTips));
       }
       if (y < top || y > bottom) continue;
@@ -1892,10 +1984,9 @@ function renderViewport(now=performance.now()) {
       }
       const card = visibleCards.get(box);
       if (motion && !motion.finished) {
-        const reveal=easeOut((age-(parent?165:0))/220);
+        const reveal=easeOut((age-(parent?60:0))/220);
         card.style.opacity=reveal;
-        card.style.transformOrigin='left center';
-        card.style.transform=reveal<1?'scale('+(0.78+.22*reveal)+')':'';
+        card.style.transform='';
         card.style.pointerEvents=reveal<.5?'none':'';
         card.lastElementChild.style.opacity=unit((age-(parent?245:65))/145);
       }
@@ -2196,7 +2287,17 @@ function articleExcerpt(title,content,publisher) {
   return excerpt.slice(0,420);
 }
 
-async function readArticles(item,results,selected,readPages,priorLimits,signal,onProgress,errors,onSignals) {
+function articleStats(audit) {
+  const stats={total:audit.size,full:0,fallback:0,matched:0};
+  for (const item of audit.values()) {
+    if (item.full) stats.full++;
+    else if (item.full===false) stats.fallback++;
+    if (item.matched) stats.matched++;
+  }
+  return stats;
+}
+
+async function readArticles(item,results,selected,readPages,priorLimits,signal,onProgress,errors,onSignals,audit=new Map()) {
   const pending=new Map();
   for (const result of results) {
     const tool=selected.find(t=>t.id===result.id);
@@ -2210,19 +2311,35 @@ async function readArticles(item,results,selected,readPages,priorLimits,signal,o
     }
   }
   let pages=0;
-  const jobs=[...pending.keys()].filter(k=>!readPages.has(k));
+  if (!pending.size) return {pages,priorLimits};
+  for (const key of pending.keys()) if (!audit.has(key)) audit.set(key,{});
+  // Spend limited host slots on recent evidence first, including unscored headlines.
+  const jobs=[...pending.keys()].filter(k=>!readPages.has(k))
+    .sort((a,b)=>ageInDays(pending.get(a)[0].event)-ageInDays(pending.get(b)[0].event));
+  let lastUpdate=-Infinity;
+  function progress(label,force=false) {
+    const now=performance.now();
+    if (!force && now-lastUpdate<250) return;
+    lastUpdate=now;
+    const articles=articleStats(audit);
+    onProgress?.({articles,stage:label+' · '+articles.total+' candidates · '+articles.full+' full texts read · '+articles.matched+' weighted matches'});
+  }
+  for (const k of pending.keys()) if (readPages.has(k)) scoreArticle(k);
   const destinations=new Map();
   async function batch(tasks,publisherLookup) {
     if (!tasks.length) return;
     signal?.throwIfAborted();
-    onProgress?.({stage:(publisherLookup?'Matching publisher headlines':'Reading article bodies')+' · '+tasks.length+' links'});
+    const label=publisherLookup?'Checking '+tasks.length+' publisher sites':'Checking article links';
+    progress(label,true);
     await readCustomSites({...item,depth:1,articleBatch:true,priorLimits,publisherLookup},tasks,msg=>{
       if (msg.type==='page' && msg.body_text) {
         const key=jobs[Number(msg.toolId)];
         readPages.set(key,msg);
         scoreArticle(key);
+        progress(label);
       }
       if (msg.type==='destination') destinations.set(msg.index,msg.url);
+      if (msg.type==='progress') progress(label);
       if (msg.type==='done') { pages+=msg.pages||0; priorLimits=msg.limits||priorLimits; }
       if (msg.type==='error' && msg.message) errors.push(msg.message);
     },[],signal);
@@ -2243,6 +2360,7 @@ async function readArticles(item,results,selected,readPages,priorLimits,signal,o
   await batch([...publishers].map(([url,toolId])=>({toolId,urls:[url]})),lookup);
   await batch([...destinations].map(([toolId,url])=>({toolId,urls:[url]})));
   for (const key of pending.keys()) scoreArticle(key);
+  progress('Article checks complete',true);
   return {pages,priorLimits};
 
   function scoreArticle(key) {
@@ -2268,6 +2386,9 @@ async function readArticles(item,results,selected,readPages,priorLimits,signal,o
       Object.assign(event,{direction,qualitative,quantitative,info:direction==null,factors:factors(hits,metrics),
         term:[...hits,...metrics].map(h=>h.term+' ('+(h.weight??h.value)+')').join(', ')});
     }
+    const entryStats=audit.get(key);
+    entryStats.full=entries.some(({event})=>event.content_source==='full_text');
+    entryStats.matched ||= entries.some(({event})=>Number.isFinite(event.direction));
     onSignals?.(entries.map(entry=>entry.event));
   }
 }
@@ -2380,7 +2501,7 @@ async function checkSources(item, onProgress, signal,onSignals) {
   const requestErrors=[];
   scoreTime=Date.now();
   let pages=0, pruned=0, visited=item.discovery?.visited || [], priorLimits;
-  const readPages=new Map();
+  const readPages=new Map(),articleAudit=new Map();
   const selected = tools.filter(tool => equipped(item).includes(tool.id));
   if (item.links.length) {
     const merge = (key,preferred) => {
@@ -2490,7 +2611,7 @@ async function checkSources(item, onProgress, signal,onSignals) {
     report();
   }
   async function hydrate() {
-    const batch=await readArticles(item,results,selected,readPages,priorLimits,signal,onProgress,requestErrors,onSignals);
+    const batch=await readArticles(item,results,selected,readPages,priorLimits,signal,onProgress,requestErrors,onSignals,articleAudit);
     pages+=batch.pages;
     priorLimits=batch.priorLimits;
     signal?.throwIfAborted();
@@ -2614,7 +2735,10 @@ async function checkSources(item, onProgress, signal,onSignals) {
     }
   }
   await hydrate();
-  const retained=uniqueSignals(item,results.flatMap(r=>r.events),entities);
+  const records=results.flatMap(r=>r.events);
+  const retained=uniqueSignals(item,records,entities);
+  const articles=articleStats(articleAudit);
+  articles.filtered=records.filter(e=>!e.info && Number.isFinite(e.direction)).length-retained.length;
   for (const r of results) {
     for (const c of r.checks) {
       c.articles=new Set(r.events.filter(e=>e.origin===c.url && !e.carried).map(e=>canonicalLink(e.link))).size;
@@ -2635,7 +2759,7 @@ async function checkSources(item, onProgress, signal,onSignals) {
   }
   const discovery = {records:discoveryIndex(item,retained,headlines,selected),
     visited,searched:[...new Set([...prior,...searched].map(t=>t.toLowerCase()))].slice(-2000),latest:searched};
-  return { links: [...item.links], simulated: [], results, discovery, pages, pruned, requestErrors:[...new Set(requestErrors)], searches };
+  return { links: [...item.links], simulated: [], results, discovery, pages, pruned, articles, requestErrors:[...new Set(requestErrors)], searches };
 }
 
 function presetMetrics() {

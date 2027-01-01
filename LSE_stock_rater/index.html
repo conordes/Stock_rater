@@ -249,6 +249,24 @@
         <div class="rating"><small>Stock Rater Score</small><div id="score"></div><select id="treePeriod" aria-label="Tree timeframe"></select></div>
       </div>
       <div id="aiComparison" aria-live="polite" hidden></div>
+      <div class="canvas">
+        <p id="emptyTree" hidden>No scored matches. Check the sources below or run a sweep.</p><div id="tree"></div>
+        <div class="zoom-tools" role="group" aria-label="Tree view">
+          <button id="minus" aria-label="Zoom out">−</button>
+          <output id="zoomValue"></output>
+          <button id="plus" aria-label="Zoom in">+</button>
+          <button id="fit">Reset / Fit</button>
+          <button id="collapse" hidden>Collapse</button>
+        </div>
+      </div>
+      <div id="inspector" hidden><div id="info"></div><button class="quiet" id="dismiss" aria-label="Close inspector">✕</button></div>
+    </section>
+    <section class="panel" id="sweepMetrics" aria-label="Sweep metrics">
+        <table>
+          <thead><tr><th>Metric</th><th id="metricMode">Last sweep</th></tr></thead>
+          <tbody id="metricRows"></tbody>
+        </table>
+        <p id="articleFlow"></p>
       <details id="analysisPanel">
         <summary id="analysisSummary">Evidence quality &amp; score history</summary>
         <div id="qualityStats"></div>
@@ -265,17 +283,6 @@
         <div id="backtestOutput" role="status"></div>
       </details>
 
-      <div class="canvas">
-        <p id="emptyTree" hidden>No scored matches. Check the sources below or run a sweep.</p><div id="tree"></div>
-        <div class="zoom-tools" role="group" aria-label="Tree view">
-          <button id="minus" aria-label="Zoom out">−</button>
-          <output id="zoomValue"></output>
-          <button id="plus" aria-label="Zoom in">+</button>
-          <button id="fit">Reset / Fit</button>
-          <button id="collapse" hidden>Collapse</button>
-        </div>
-      </div>
-      <div id="inspector" hidden><div id="info"></div><button class="quiet" id="dismiss" aria-label="Close inspector">✕</button></div>
     </section>
     <details id="evidence"><summary id="evidenceSummary">Evidence</summary><ul id="signalList"></ul></details>
     <details><summary id="sourceSummary">Sweep sources</summary><ul id="sources"></ul></details>

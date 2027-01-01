@@ -447,3 +447,15 @@ main nav svg { width:19px; height:19px; fill:none; stroke:currentColor; stroke-w
 #eventHistory, #conflicts, #backtestOutput { max-height:215px; overflow:auto; overflow-wrap:anywhere; }
 #analysisPanel a { color:var(--mint); }
 #analysisPanel p { margin:5px 0; }
+
+#sweepMetrics {margin-top:14px;padding:6px 20px 12px}
+#sweepMetrics :is(th,td) {padding:10px 0;font-size:13px}
+#sweepMetrics th:first-child {width:69%}
+#sweepMetrics :is(th,td):last-child {text-align:right;font-variant-numeric:tabular-nums;color:#edf1f2}
+#sweepMetrics tbody th {font-weight:400;color:#d4dddd}
+#sweepMetrics tbody tr {cursor:default}
+#sweepMetrics td strong {font-size:15px;background:none}
+#sweepMetrics td strong::before {content:'';display:inline-block;width:8px;height:8px;background:currentColor;border-radius:50%;margin-right:7px}
+#articleFlow {font-size:12px;line-height:1.6;color:var(--muted);margin:8px 0 0}
+#articleFlow:empty {display:none}
+#analysisPanel {margin-top:12px;padding:12px 0 0;border-top:1px solid var(--line);border-bottom:none}
