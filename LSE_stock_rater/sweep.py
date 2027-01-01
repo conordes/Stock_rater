@@ -5,31 +5,94 @@ limited number of same-site links, and extracts readable text for the tree.
 """
 
 import hashlib
+from html import unescape
 import ipaddress
 import json
 import re
 import socket
+import ssl
 import sys
 import time
+import os
+import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor, Future, wait, FIRST_COMPLETED
+from contextlib import closing
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import urllib.error
 import urllib.request
 from html.parser import HTMLParser
-from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
+from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, unquote
 from xml.etree import ElementTree
 
-MAX_BYTES = 1_000_000
-MAX_ITEMS = 15
-SKIP_TAGS = {'script', 'style', 'svg', 'template'}
+MAX_BYTES = 200 * 1024
+TIMEOUT = 5
+GDELT_HOST = 'api.gdeltproject.org'
+
+
+def request_timeout(url):
+    return 12 if (urlparse(url).hostname or '').rstrip('.') == GDELT_HOST else TIMEOUT
+
+
+def tls_context():
+    try:
+        import certifi
+    except ImportError:
+        return ssl.create_default_context()
+    return ssl.create_default_context(cafile=certifi.where())
+
+
+WORKERS = 6
+CACHE_TTL = 900
+DOMAIN_LIMIT = 10
+SKIP_TAGS = {'script', 'style', 'svg', 'template', 'nav', 'header', 'footer', 'aside', 'noscript'}
 SKIP_EXT = ('.jpg', '.jpeg', '.png', '.gif', '.webp', '.svg', '.pdf', '.zip',
             '.mp4', '.mp3', '.css', '.js', '.ico', '.woff', '.woff2')
 TRACKING_PARAMS = {
-    'utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content',
-    'ref', 'fbclid'
+    'preflang', 'utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content',
+    'ref', 'fbclid', 'gclid', 'dclid', 'ref_src', 'msclkid', 'mc_cid', 'mc_eid', 'srsltid'
 }
 HOST_OK = {}
 LAST_HIT = {}
+CACHE_PATH = os.environ.get('STOCK_RATER_CACHE')
+
+
+def cache_db():
+    db = sqlite3.connect(CACHE_PATH, timeout=1)
+    db.execute('CREATE TABLE IF NOT EXISTS pages (key TEXT PRIMARY KEY, expires REAL, body TEXT)')
+    db.execute('CREATE TABLE IF NOT EXISTS hosts (host TEXT PRIMARY KEY, next REAL)')
+    return db
+
+
+def cached_page(url, page=None):
+    if not CACHE_PATH:
+        return
+    key = hashlib.sha256(url.encode()).hexdigest()
+    try:
+        with closing(cache_db()) as db, db:
+            now = time.time()
+            if page is None:
+                row = db.execute('SELECT body FROM pages WHERE key=? AND expires>?', (key,now)).fetchone()
+                return json.loads(row[0]) if row else None
+            db.execute('DELETE FROM pages WHERE expires<=?', (now,))
+            db.execute('INSERT OR REPLACE INTO pages VALUES (?,?,?)', (key,now+CACHE_TTL,json.dumps(page,ensure_ascii=False)))
+            db.execute('DELETE FROM pages WHERE key IN (SELECT key FROM pages ORDER BY expires DESC LIMIT -1 OFFSET 256)')
+    except (sqlite3.Error, ValueError):
+        return  # A cache miss must never fail a sweep.
+
+
+def skip_reason(url):
+    path = urlparse(url).path.lower()
+    if path.endswith(SKIP_EXT) or re.search(
+            r'/(login|logout|sign-?in|sign-?up|subscribe|account|cart|checkout|privacy(-policy)?|cookies?|terms-of-use|careers|contact-us|sitemap)(/|$)', path):
+        return 'Non-article URL'
+    return ''
+
+
+def link_key(url):
+    parts = urlparse(url)
+    return parts.netloc.lower().removeprefix('www.') + parts.path.rstrip('/') + '?' + parts.query
 
 
 def emit(payload):
@@ -72,51 +135,103 @@ class PageParser(HTMLParser):
         self.hrefs = []
         self.metas = {}
         self.dates = []
+        self.language = self.canonical = ''
+        self.anchor = None
+        self.body_depth = 0
+        self.has_body = False
+        self.body_parts = []
+        self.notice = []
 
     def handle_starttag(self, tag, attrs):
         attrs = {key.lower(): value or '' for key, value in attrs}
+        if tag in {'div','section','dialog','form','span','p','ul'}:
+            marker = ' '.join(attrs.get(k,'') for k in ('id','class','aria-label','role'))
+            if self.notice or re.search(r'cookie|consent|gdpr|privacy-banner|navigation|complementary|sidebar',marker,re.I):
+                self.notice.append(tag)
+        if self.notice:
+            return
         if tag in SKIP_TAGS:
             self.skip += 1
             return
         if self.skip:
             return
+        if tag == 'html':
+            self.language = attrs.get('lang', '').strip().lower()
+        if tag == 'link' and 'canonical' in attrs.get('rel', '').lower().split():
+            self.canonical = attrs.get('href', '')
+        if tag in {'article', 'main'}:
+            self.body_depth += 1
+            self.has_body = True
         if tag == 'title':
             self.in_title = True
         if tag == 'meta':
             name = (attrs.get('property') or attrs.get('name') or '').lower()
             if name:
                 self.metas[name] = attrs.get('content', '')
-        if tag == 'a' and attrs.get('href'):
-            self.hrefs.append(attrs['href'])
+        if tag == 'a':
+            self.anchor = None
+            lang = attrs.get('hreflang','')
+            if attrs.get('href') and (not lang or re.match(r'^en(?:[-_]|$)', lang, re.I)) and 'download' not in attrs:
+                self.anchor = [attrs['href'], attrs.get('aria-label', ''), self.body_depth]
+                self.hrefs.append(self.anchor)
         if tag == 'time' and attrs.get('datetime'):
             self.dates.append(attrs['datetime'])
         if tag in {'p', 'br', 'li', 'h1', 'h2', 'h3', 'h4', 'tr', 'div', 'section'}:
             self.text_parts.append('\n')
+            if self.body_depth:
+                self.body_parts.append('\n')
 
     def handle_endtag(self, tag):
+        if self.notice:
+            if tag == self.notice[-1]:
+                self.notice.pop()
+            return
         if tag in SKIP_TAGS and self.skip:
             self.skip -= 1
             return
+        if self.skip:
+            return
+        if tag in {'article', 'main'}:
+            self.body_depth = max(0, self.body_depth - 1)
+        if tag == 'a':
+            self.anchor = None
         if tag == 'title':
             self.in_title = False
 
     def handle_data(self, data):
-        if self.skip:
+        if self.skip or self.notice:
             return
+        if self.anchor is not None:
+            self.anchor[1] = (self.anchor[1] + ' ' + data)[:350]
         if self.in_title:
             self.title_parts.append(data)
         else:
             self.text_parts.append(data)
+            if self.body_depth:
+                self.body_parts.append(data)
 
 
 def host_key(url):
-    host = (urlparse(url).hostname or '').lower().removeprefix('www.')
+    host = (urlparse(url).hostname or '').lower().rstrip('.').removeprefix('www.')
     return host
 
 
 def pace_host(url):
     host = host_key(url)
-    min_gap = 5.0 if 'gdeltproject.org' in host else 0.75
+    min_gap = 0.5
+    if CACHE_PATH:
+        try:
+            with closing(cache_db()) as db, db:
+                db.execute('BEGIN IMMEDIATE')
+                now = time.time()
+                db.execute('DELETE FROM hosts WHERE next<?', (now,))
+                row = db.execute('SELECT next FROM hosts WHERE host=?', (host,)).fetchone()
+                start = max(now,row[0]) if row else now
+                db.execute('INSERT OR REPLACE INTO hosts VALUES (?,?)', (host,start+min_gap))
+            time.sleep(max(0,start-time.time()))
+            return
+        except sqlite3.Error:
+            pass
     wait = min_gap - (time.monotonic() - LAST_HIT.get(host, 0))
     if wait > 0:
         time.sleep(wait)
@@ -148,7 +263,14 @@ def assert_public(hostname):
 
 
 def clean_url(url, resolve=True):
-    parts = urlparse((url or '').strip())
+    value = (url or '').strip()
+    # Pasted links sometimes lose the opening bracket or closing parenthesis.
+    markdown = re.search(r'\]\(\s*<?(https?://[^\s>]+)', value, re.I)
+    if markdown:
+        value = markdown[1]
+        if value.endswith(')') and value.count(')') > value.count('('):
+            value = value[:-1]
+    parts = urlparse(value)
     if parts.scheme not in {'http', 'https'}:
         raise ValueError('Only http and https links can be read')
     if parts.username or parts.password:
@@ -158,19 +280,66 @@ def clean_url(url, resolve=True):
     if resolve:
         assert_public(parts.hostname)
     query = [(k, v) for k, v in parse_qsl(parts.query) if k.lower() not in TRACKING_PARAMS and not k.lower().startswith('utm_')]
+    if parts.hostname.rstrip('.') == GDELT_HOST:
+        present = {k.lower() for k, _ in query}
+        for key, default in [('timespan', '3d'), ('maxrecords', '25')]:
+            if key not in present:
+                query.append((key, default))
     authority = parts.netloc.lower()
     if (parts.scheme, parts.port) in {('https', 443), ('http', 80)}:
         authority = authority.rsplit(':', 1)[0]
-    return parts._replace(netloc=authority, path=parts.path or '/', query=urlencode(sorted(query)), fragment='').geturl()
+    return parts._replace(netloc=authority, path=parts.path.rstrip('/') or '/', query=urlencode(sorted(query)), fragment='').geturl()
+
+
+class SkipPage(Exception):
+    """A policy skip is not a failed request."""
+
+
+def domain_key(url):
+    host = host_key(url).rstrip('.')
+    try:
+        return str(ipaddress.ip_address(host))
+    except ValueError:
+        pass
+    labels = host.split('.')
+    if len(labels) > 2 and len(labels[-1]) == 2 and labels[-2] in {'co','com','org','net','gov','edu','ac'}:
+        return '.'.join(labels[-3:])
+    return '.'.join(labels[-2:])
 
 
 class Guard(urllib.request.HTTPRedirectHandler):
+    def __init__(self):
+        self.blocked = set()
+        self.counts = {}
+        self.expired = []
+        self.lock = threading.RLock()
+        self.local = threading.local()
+        self.host_locks = {}
+        self.opener = urllib.request.build_opener(self, urllib.request.HTTPSHandler(context=tls_context()))
+
+    def allowed(self, url):
+        with self.lock:
+            return host_key(url) not in self.blocked and self.counts.get(domain_key(url), 0) < DOMAIN_LIMIT
+
+    def reserve(self, url):
+        with self.lock:
+            if not self.allowed(url) or skip_reason(url):
+                raise SkipPage()
+            domain = domain_key(url)
+            self.counts[domain] = self.counts.get(domain, 0) + 1
+            host_lock = self.host_locks.setdefault(host_key(url),threading.Lock())
+        assert_public(urlparse(url).hostname)
+        with host_lock:
+            remaining(self.local.deadline)
+            pace_host(url)
+            remaining(self.local.deadline)
+            if host_key(url) in self.blocked:
+                raise SkipPage()
+
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        clean_url(newurl)
+        self.reserve(clean_url(newurl, resolve=False))
+        req.timeout = remaining(self.local.deadline)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
-
-
-OPENER = urllib.request.build_opener(Guard)
 
 
 def short_error(exc):
@@ -186,11 +355,22 @@ def short_error(exc):
     return 'Could not read this page'
 
 
-def read_limited(response):
+def remaining(deadline):
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError()
+    return left
+
+
+def read_limited(response, deadline):
     chunks = []
     total = 0
     while total < MAX_BYTES:
-        block = response.read(min(65536, MAX_BYTES - total))
+        left = remaining(deadline)
+        sock = getattr(getattr(getattr(response,'fp',None),'raw',None),'_sock',None)
+        if sock:
+            sock.settimeout(left)
+        block = response.read1(min(65536, MAX_BYTES - total))
         if not block:
             break
         chunks.append(block)
@@ -198,21 +378,21 @@ def read_limited(response):
     return b''.join(chunks)
 
 
-def fetch(url):
-    pace_host(url)
+def fetch(url, guard):
     request = urllib.request.Request(url, headers={
         'User-Agent': 'StockRater/1.0 local research viewer',
         'Accept': 'text/html,application/xhtml+xml,application/xml,application/json,text/plain;q=0.9,*/*;q=0.1'
     })
-    with OPENER.open(request, timeout=12) as response:
+    with guard.opener.open(request, timeout=remaining(guard.local.deadline)) as response:
         final = clean_url(response.geturl())
-        raw = read_limited(response)
+        raw = read_limited(response, guard.local.deadline)
         if b'\x00' in raw[:800]:
             raise ValueError('This file is not a text page')
         charset = response.headers.get_content_charset() or 'utf-8'
         text = raw.decode(charset, errors='replace')
         kind = classify(response.headers.get('Content-Type', ''), text)
-        return {'url': final, 'text': text, 'kind': kind,
+        return {'url': final, 'base':response.geturl(), 'text': text, 'kind': kind,
+                'cacheable':not re.search('no-store|private',response.headers.get('Cache-Control',''),re.I),
                 'modified': response.headers.get('Last-Modified')}
 
 
@@ -264,20 +444,57 @@ def structured_dates(text):
                 stack.extend(reversed(obj.values()))
 
 
+def readable_body(stripped, fallback):
+    # Remove layout and consent blocks before either optional extractor runs.
+    clean = re.sub(r'<(nav|header|footer|aside|noscript)\b[^>]*>.*?</\1\s*>', ' ', stripped, flags=re.I|re.S)
+    clean = re.sub(r'<(div|section|form|dialog|span|p|ul)\b[^>]*(?:class|id|role|aria-label)=["\'][^"\']*(?:cookie|consent|gdpr|privacy-banner|navigation|sidebar|complementary)[^"\']*["\'][^>]*>.*?</\1\s*>', ' ', clean, flags=re.I|re.S)
+    try:
+        import trafilatura
+        article = trafilatura.extract(clean, include_comments=False, favor_precision=True)
+        if article:
+            return tidy(article)
+    except Exception:
+        pass
+    try:
+        from bs4 import BeautifulSoup
+        soup = BeautifulSoup(clean, 'html.parser')
+        root = soup.find('article') or soup.find('main') or soup
+        paragraphs = [p.get_text(' ', strip=True) for p in root.find_all('p')]
+        if any(paragraphs):
+            return tidy('\n'.join(paragraphs))
+    except ImportError:
+        pass
+    section = re.search(r'<article\b[^>]*>(.*?)</article\s*>', clean, re.I|re.S) or re.search(r'<main\b[^>]*>(.*?)</main\s*>', clean, re.I|re.S)
+    paragraphs = re.findall(r'<p\b[^>]*>(.*?)</p\s*>', section[1] if section else clean, re.I|re.S)
+    return tidy('\n'.join(strip_tags(p) for p in paragraphs)) or fallback
+
+
 def parse_html(text, url):
     stripped = re.sub(r'<(script|style|svg|template)\b[^>]*>.*?</\1>', ' ', text, flags=re.I | re.S)
     parser = PageParser()
     parser.feed(stripped)
     parser.close()
+    if parser.language and not re.match(r'^en(?:[-_]|$)', parser.language):
+        raise SkipPage()
+    canonical = ''
+    if parser.canonical:
+        try:
+            canonical = clean_url(urljoin(url, parser.canonical), resolve=False)
+        except ValueError:
+            pass
     title = tidy(' '.join(parser.title_parts))[:180] or host_key(url) or 'Page'
-    body = tidy(''.join(parser.text_parts))
+    body = tidy(''.join(parser.body_parts if parser.has_body else parser.text_parts))
+    body = unescape(readable_body(stripped,body)).replace('\xa0',' ')
+    if host_key(url) in {'news.google.com','consent.google.com'} or body.strip()==title:
+        body = ''
     summary = (parser.metas.get('description') or parser.metas.get('og:description') or '').strip()
     keys = ('article:published_time', 'pubdate', 'date', 'dc.date', 'article:modified_time', 'og:updated_time')
     date = (first_date(*(parser.metas.get(k) for k in keys))
             or first_date(*structured_dates(text)) or first_date(*parser.dates))
-    links = []
-    unique = set()
-    for href in parser.hrefs:
+    anchors = {}
+    for href, label, in_body in parser.hrefs:
+        if parser.has_body and not in_body:
+            continue
         if href.startswith(('#', 'mailto:', 'javascript:', 'data:')):
             continue
         try:
@@ -287,15 +504,15 @@ def parse_html(text, url):
         path = urlparse(absolute).path.lower()
         if path.endswith(SKIP_EXT) or host_key(absolute) != host_key(url):
             continue
-        if absolute not in unique:
-            unique.add(absolute)
-            links.append(absolute)
+        anchors[absolute] = (anchors.get(absolute,'') + ' ' + label).strip()[:500]
     return {
         'title': title,
-        'text': body or summary or title,
+        'text': body,
         'summary': tidy(summary)[:300],
         'date': date,
-        'links': links
+        'canonical': canonical,
+        'anchors': anchors,
+        'links': list(anchors)
     }
 
 
@@ -320,17 +537,18 @@ def parse_feed(text, url):
                 date = first_date(value)
             elif name in {'description', 'summary', 'content'} and not summary:
                 summary = tidy(strip_tags(value))
-            elif name == 'link' and not link:
+            elif name == 'link' and not link and child.get('rel','alternate') == 'alternate':
                 link = child.attrib.get('href') or value
-        item_url = url
-        if link:
-            try:
-                item_url = clean_url(urljoin(url, link))
-            except ValueError:
-                item_url = url
-        if host_key(item_url) == host_key(url) and item_url not in links and not urlparse(item_url).path.lower().endswith(SKIP_EXT):
-            links.append(item_url)
+        if not link:
+            continue
+        try:
+            item_url = clean_url(urljoin(url, link), resolve=False)
+        except ValueError:
+            continue
+        if skip_reason(item_url) or link_key(item_url) == link_key(url):
+            continue
         if title or summary:
+            links.append(item_url)
             items.append({
                 'title': title or 'Headline',
                 'url': item_url,
@@ -340,9 +558,36 @@ def parse_feed(text, url):
                 'kind': 'headline',
                 'hop': 1
             })
-        if len(items) >= MAX_ITEMS:
-            break
     return items, links
+
+
+def json_feed(data, url):
+    rows = data if isinstance(data, list) else None
+    if isinstance(data, dict):
+        rows = next((data[k] for k in ('items','articles','entries','results','data')
+                     if isinstance(data.get(k),list)), None)
+    if rows is None:
+        return None
+    items = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        href = row.get('url') or row.get('link') or row.get('external_url')
+        title = row.get('title') or row.get('headline')
+        if not isinstance(href, str) or not isinstance(title, str):
+            continue
+        try:
+            link = clean_url(urljoin(url, href), resolve=False)
+        except ValueError:
+            continue
+        if skip_reason(link) or link_key(link) == link_key(url):
+            continue
+        body = row.get('summary') or row.get('description') or row.get('content_text') or row.get('content_html') or ''
+        summary = tidy(strip_tags(str(body)))
+        date = first_date(*(row.get(k) for k in ('date_published','date_modified','publishedAt','datePublished','pubDate','published','updated','date')))
+        items.append(dict(title=title[:180], url=link, date=date, text=summary or title,
+                          summary=summary[:300], kind='headline'))
+    return items if items or isinstance(data, dict) and 'items' in data else None
 
 
 def json_text(data):
@@ -377,8 +622,11 @@ def json_title(data, url):
 
 def records_from(fetched, job):
     records, links = extract_records(fetched, job)
+    if records and records[0]['kind'] == 'headline':
+        job['anchors'] = {r['url']:r['title'] for r in records}
     now = datetime.now(timezone.utc)
     for record in records:
+        record['hop'] = job['hop']
         data = record.get('data')
         fields = data if isinstance(data, dict) else {}
         date = first_date(record.get('date'), fields.get('datePublished'), fields.get('publishedAt'),
@@ -394,32 +642,36 @@ def extract_records(fetched, job):
     text = fetched['text']
     hop = job['hop']
     if kind == 'html':
-        page = parse_html(text, url)
+        page = parse_html(text, fetched.get('base',url))
+        job['canonical'] = page['canonical']
+        job['anchors'] = page['anchors']
         body = page['text']
-        if hop > 1:
-            body = 'Linked from ' + job['parent'] + '\n\n' + body
         return [{
             'title': page['title'],
             'url': url,
             'date': page['date'],
             'text': body,
+            'body_text': body,
+            'content_source': 'full_text' if body else 'headline_only',
             'summary': page['summary'],
             'kind': 'page',
             'hop': hop
         }], page['links']
     if kind == 'xml':
         try:
-            items, links = parse_feed(text, url)
+            items, links = parse_feed(text, fetched.get('base',url))
         except ElementTree.ParseError:
             items, links = [], []
-        if items:
-            return items, links
+        return items, links
     if kind == 'json':
         try:
             data = json.loads(text)
         except json.JSONDecodeError:
             data = None
         if data is not None:
+            items = json_feed(data, fetched.get('base',url))
+            if items is not None:
+                return items, [item['url'] for item in items]
             return [{
                 'title': json_title(data, url),
                 'url': url,
@@ -431,8 +683,6 @@ def extract_records(fetched, job):
                 'hop': hop
             }], []
     body = tidy(strip_tags(text)) or 'No readable text on this page.'
-    if hop > 1:
-        body = 'Linked from ' + job['parent'] + '\n\n' + body
     return [{
         'title': host_key(url) or 'Page',
         'url': url,
@@ -448,86 +698,256 @@ def clip(url):
     return url if len(url) <= 110 else url[:107] + '...'
 
 
-def crawl(payload):
-    depth = payload.get('depth') or 1
+def tokens(text):
+    return ' ' + ' '.join(re.findall(r'[^\W_]+', text.casefold())) + ' '
+
+
+def link_score(url, label, targets, entities):
+    anchor = tokens(label)
+    slug = tokens(unquote(urlparse(url).path))
+    direct = max((6 * (name in anchor) + 4 * (name in slug) for name in targets), default=0)
+    related = max((3 * (name in anchor) + 2 * (name in slug) for name in entities), default=0)
+    return direct + related
+
+
+def first_hop_entities(pages, targets):
+    for page in pages:
+        snippet = page.get('summary') or page.get('text', '')[:350]
+        for text in (page.get('title', ''), snippet):
+            for match in re.finditer(r'(?i:\b(?:supplier|customer|partner|regulator|partners with|supplied by|supplies to))\s+([A-Z][\w-]{1,31})', text):
+                prefix = tokens(' '.join(text[:match.start()].split()[-5:]))
+                if any(name in prefix for name in targets):
+                    yield tokens(match[1])
+
+
+def load_page(url, guard, deadline):
+    guard.local.deadline = deadline
+    cached = cached_page(url)
+    if cached:
+        with guard.lock:
+            if not guard.allowed(url):
+                raise SkipPage()
+            domain = domain_key(url)
+            guard.counts[domain] = guard.counts.get(domain,0)+1
+        return cached, True
+    guard.reserve(url)
     try:
-        depth = max(1, min(100, int(depth)))
+        page = fetch(url, guard)
+    except (urllib.error.URLError, TimeoutError) as exc:
+        if (getattr(exc,'code',None) in {401,403,429} or isinstance(exc,TimeoutError)
+                or isinstance(getattr(exc,'reason',None),TimeoutError)):
+            with guard.lock:
+                guard.blocked.update((host_key(getattr(exc,'url',None) or url),host_key(url)))
+        raise
+    return page, False
+
+
+def schedule(pool, frontier, guard, seen, hop, skipped_seeds, counts):
+    # One outstanding task per host. Fill idle slots from other hosts while
+    # the main thread parses, deduplicates and emits completed responses.
+    queue = list(frontier.items())
+    active = {}
+    attempts = 0
+    while queue or active:
+        busy = {host_key(job['url']) for _,job in active.values()}
+        pending = []
+        for key,job in queue:
+            url = job['url']
+            if key in seen or not guard.allowed(url):
+                if hop == 1 and key not in seen:
+                    reason = 'Host blocked' if host_key(url) in guard.blocked else 'Domain limit reached'
+                    skipped_seeds.update(dict.fromkeys(job['owners'],reason))
+                continue
+            if hop > 1 and (attempts >= 8 or counts['success']+len(active) >= 4):
+                if attempts < 8:
+                    pending.append((key,job))
+                continue
+            if len(active) == WORKERS or host_key(url) in busy:
+                pending.append((key,job))
+                continue
+            attempts += 1
+            busy.add(host_key(url))
+            job.update(hop=hop,seed=hop==1,started=time.perf_counter())
+            job['deadline'] = time.monotonic()+request_timeout(url)
+            active[pool.submit(load_page,url,guard,job['deadline'])] = (key,job)
+        queue = pending
+        if not active:
+            break
+        # Socket timeouts alone cannot bound a stalled DNS lookup or trickled headers.
+        deadline = min(job['deadline'] for _,job in active.values())
+        completed,pending_futures = wait(active, timeout=max(0,deadline-time.monotonic()), return_when=FIRST_COMPLETED)
+        for future in pending_futures:
+            key,job = active[future]
+            if time.monotonic() < job['deadline']:
+                continue
+            del active[future]
+            with guard.lock:
+                guard.blocked.add(host_key(job['url']))
+            if not future.cancel():
+                guard.expired.append(future)
+            timeout = Future()
+            timeout.set_exception(TimeoutError())
+            yield key,job,timeout
+        for future in completed:
+            key,job = active.pop(future)
+            yield key,job,future
+
+
+def crawl(payload):
+    pool = ThreadPoolExecutor(max_workers=WORKERS)
+    guard = Guard()
+    try:
+        crawl_levels(payload,pool,guard)
+    finally:
+        pool.shutdown(wait=False,cancel_futures=True)
+    return any(not task.done() for task in guard.expired)
+
+
+def matching_article(title, anchors, publisher):
+    words = set(tokens(title).split())
+    if len(words) < 4:
+        return None
+    best, result = .79, None
+    for url, label in anchors.items():
+        if domain_key(url) != domain_key(publisher) or skip_reason(url):
+            continue
+        slug = unquote(urlparse(url).path.rstrip('/').split('/')[-1])
+        for candidate in (label, slug):
+            other = set(tokens(candidate).split())
+            overlap = len(words & other) / len(words | other)
+            if overlap > best:
+                result, best = url, overlap
+    return result
+
+
+def crawl_levels(payload,pool,guard):
+    limits = payload.get('priorLimits') or {}
+    guard.blocked.update(h for h in limits.get('blocked', []) if isinstance(h,str))
+    guard.counts.update({k:v for k,v in limits.get('counts', {}).items() if isinstance(v,int) and 0<v<=DOMAIN_LIMIT})
+    lookup = payload.get('publisherLookup') or {}
+    try:
+        depth = max(1, min(100, int(payload.get('depth', 2))))
     except (TypeError, ValueError):
-        depth = 1
-    # All configured seeds refresh. The rest of the budget grows with depth.
+        depth = 2
+    targets = {tokens(v) for v in (payload.get('company'), payload.get('ticker')) if isinstance(v,str)}
+    targets.discard('  ')
+    entities = {tokens(v) for v in payload.get('entities', []) if isinstance(v,str) and v.strip()}
     history = {key: i for i, key in enumerate(payload.get('visited') or [])}
     visited = {}
     def fingerprint(url):
         return hashlib.sha256(url.encode()).hexdigest()[:24]
 
     frontier = {}
+    skipped_seeds = {}
     for task in payload.get('tasks') or []:
         tool_id = str(task.get('toolId') or '')
         for raw in task.get('urls') or []:
             try:
-                url = clean_url(str(raw))
+                url = clean_url(str(raw), resolve=False)
+                reason = skip_reason(url)
+                if reason:
+                    raise ValueError(reason)
             except (ValueError, TypeError) as exc:
-                emit({'type':'error', 'toolId':tool_id, 'url':str(raw), 'seed':True, 'message':str(exc)})
+                emit({'type':'error','toolId':tool_id,'url':str(raw),'seed':True,'message':str(exc)})
                 continue
-            frontier.setdefault(url, {'owners':{}, 'parent':url})['owners'][tool_id] = url
+            seed = frontier.setdefault(link_key(url), dict(url=url,owners={},parent=url))
+            seed['owners'][tool_id] = url
 
-    seen = set()
-    done = failures = 0
-    remaining = 4 * (depth - 1)
-    total = len(frontier) + remaining
+    seen, canonical_pages = set(), set()
+    done = failures = skipped = hits = 0
+    total = len(frontier) + 4 * (depth - 1)
     for hop in range(1, depth + 1):
-        if not frontier or (hop > 1 and not remaining):
+        if not frontier:
             break
-        following = {}
-        # Prefer unseen links, then the least recently read. Equal priorities keep page order.
-        order = sorted(frontier, key=lambda url: history.get(fingerprint(url), -1)) if hop > 1 else frontier
-        for url in order:
-            if hop > 1 and not remaining:
-                break
-            if url in seen:
+        candidates = []
+        counts = {'success':0}
+        emit({'type':'progress','done':done,'total':total,'stage':f'Checking level {hop}/{depth}…'})
+        for key,job,future in schedule(pool,frontier,guard,seen,hop,skipped_seeds,counts):
+            url = job['url']
+            if key in seen:
                 continue
-            seen.add(url)
-            if hop > 1:
-                remaining -= 1
-            job = frontier[url]
-            job.update(url=url, hop=hop, seed=hop == 1)
-            emit({'type':'progress', 'done':done+failures, 'total':total,
-                  'stage':f'Level {hop}/{depth} · Page {done+failures+1} of up to {total} · {clip(url)}'})
-            started = time.perf_counter()
+            seen.add(key)
+            emit({'type':'progress','done':done,'total':total,
+                  'stage':f'Level {hop}/{depth} · Page {done+1} of up to {total} · {clip(url)}'})
+            started = job['started']
             try:
-                assert_public(urlparse(url).hostname)
-                fetched = fetch(url)
+                fetched, cached = future.result()
+                hits += int(cached)
                 final = fetched['url']
-                visited[fingerprint(url)] = None
-                visited[fingerprint(final)] = None
-                if final != url and final in seen:
-                    continue
-                seen.add(final)
-                if final in frontier:
-                    job['owners'].update(frontier[final]['owners'])
-                pages, links = records_from(fetched, job)
-                elapsed = round(time.perf_counter() - started, 3)
+                final_key = link_key(final)
+                visited[fingerprint(url)] = visited[fingerprint(final)] = None
+                if final_key != key and final_key in seen:
+                    raise SkipPage()
+                seen.add(final_key)
+                if final_key in frontier:
+                    job['owners'].update(frontier[final_key]['owners'])
+                if fetched['kind'] == 'html' and re.search(
+                        r'<title[^>]*>\s*(access denied|just a moment|sign in to continue|captcha)|subscribe to (continue reading|read the full article)',
+                        fetched['text'][:50000], re.I):
+                    raise ValueError('Access restricted')
+                pages, links = records_from(fetched,job)
+                if not cached and fetched.get('cacheable') and pages:
+                    cached_page(url, fetched)
+                canonical = job.get('canonical') or final
+                canonical_key = link_key(canonical)
+                if canonical_key in canonical_pages:
+                    raise SkipPage()
+                canonical_pages.update((key,final_key,canonical_key))
+                seen.add(canonical_key)
+                visited[fingerprint(canonical)] = None
+                if canonical_key in frontier:
+                    job['owners'].update(frontier[canonical_key]['owners'])
+                if hop == 1:
+                    entities.update(first_hop_entities(pages, targets))
+                elapsed = round(time.perf_counter()-started,3)
                 for tool_id, origin in job['owners'].items():
-                    for index, page in enumerate(pages):
+                    if lookup:
+                        for index,title in lookup.get(tool_id, {}).items():
+                            match = matching_article(title,job.get('anchors',{}),origin)
+                            if match:
+                                emit({'type':'destination','index':index,'url':match})
+                        continue
+                    for i, page in enumerate(pages):
                         emit({'type':'page','toolId':tool_id,'origin':origin,
-                              'seconds':elapsed if index == 0 else 0, **page})
+                              'seconds':elapsed if i == 0 else 0, **page})
                 done += 1
-                if hop < depth and remaining:
+                counts['success'] += 1
+                if hop < depth:
                     for link in links:
-                        if link in seen or link in frontier:
-                            continue
-                        for tool_id, origin in job['owners'].items():
-                            if host_key(link) == host_key(origin):
-                                following.setdefault(link, {'owners':{},'parent':final})['owners'][tool_id] = origin
+                        if not skip_reason(link) and guard.allowed(link):
+                            candidates.append((link,job['anchors'].get(link,''),final,job['owners']))
+            except SkipPage:
+                skipped += 1
+                if hop == 1:
+                    skipped_seeds.update(dict.fromkeys(job['owners'],'Skipped by crawl policy'))
             except Exception as exc:
                 failures += 1
                 for tool_id in job['owners']:
                     emit({'type':'error','toolId':tool_id,'url':url,'seed':hop==1,
                           'seconds':round(time.perf_counter()-started,3),'message':clip(url)+' · '+short_error(exc)})
-        frontier = following
+
+        # Rank after the full level so even the last seed can confirm an entity.
+        following = {}
+        for link,label,parent,owners in candidates:
+            key = link_key(link)
+            if key in seen or not guard.allowed(link):
+                continue
+            score = link_score(link,label,targets,entities)
+            if not score:
+                continue
+            entry = following.setdefault(key, dict(url=link, parent=parent, owners={}, score=score))
+            entry['score'] = max(score,entry['score'])
+            entry['owners'].update(owners)
+        def priority(pair):
+            entry = pair[1]
+            return (-entry['score'], history.get(fingerprint(entry['url']),-1))
+        frontier = dict(sorted(following.items(),key=priority))
+
     stage = f'Read {done} pages · {failures} failed'
-    emit({'type':'progress','done':done+failures,'total':max(done+failures,1),'stage':stage})
-    emit({'type':'done','pages':done,'visited':list(visited),'failures':failures,'stage':stage})
+    emit({'type':'progress','done':done,'total':max(done,1),'stage':stage})
+    emit({'type':'done','pages':done,'cacheHits':hits,'visited':list(visited),'failures':failures,
+          'limits':{'blocked':list(guard.blocked),'counts':guard.counts},
+          'skipped':skipped,'skippedSeeds':skipped_seeds,'stage':stage})
 
 
 def self_test():
@@ -569,7 +989,11 @@ def main():
         return
     raw = sys.stdin.buffer.read()
     payload = json.loads(raw.decode('utf-8') or '{}')
-    crawl(payload)
+    if crawl(payload):
+        # This one-shot subprocess has flushed its final NDJSON record. Do not
+        # let interpreter shutdown join workers stuck inside the OS resolver.
+        sys.stdout.flush()
+        os._exit(0)
 
 
 if __name__ == '__main__':

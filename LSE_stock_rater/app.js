@@ -105,8 +105,8 @@ function addValue(field, values, list, isLink) {
   if (!value) return true;
   if (isLink) {
     try {
-      const url = new URL(value);
-      if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error('Invalid protocol');
+      const url = sourceUrl(value);
+      if (!url) throw new Error('Invalid URL');
       value = url.href;
     } catch {
       status.textContent = 'Enter a valid URL starting with https:// or http://.';
@@ -114,7 +114,7 @@ function addValue(field, values, list, isLink) {
       return false;
     }
   }
-  if (!values.some(existing => isLink ? existing === value : existing.toLowerCase() === value.toLowerCase())) {
+  if (!values.some(existing => isLink ? canonicalLink(existing) === canonicalLink(value) : existing.toLowerCase() === value.toLowerCase())) {
     values.push(value);
   }
   field.value = '';
@@ -472,8 +472,307 @@ function quoteLabel(item) {
 
 // Keep a bounded, company-specific index. Only public news terms go to search.
 const fillerTerms = new Set(('to of if so no we up on in an at it by as is he me my now than then that these those their there some when where who which whose whom why how what just way ways still only even really very too much many most best better biggest worst top long every all any few big good bad great next last another other final full high low old ever never again for and off out over into under about after before but had have has been being was were does did do will would should can could might must may you your his her our they them its itself are here this with without while since until back near across between during against through despite amid ahead makes make made making getting get gets got take takes need needs want wants see sees shows show know worth find coming comes come gives give buy sell hold keep date time watch look looks like reports report reveals says said according plans set ready expected expectations starts latest month day days week year years today tomorrow yesterday going money million billion trillion stock stocks share shares price market markets company new news investor investors analyst analysts business wall street finance update live review fine record filing press release support skip main content footer site map contact store home faq terms privacy learn more read linked exit data page access view').split(' '));
+// Search vocabulary is deliberately narrower than the scoring dictionary.
+const genericTerms = new Set(('shortage shortages end ends ending major halt halts halted stop stops start rise rises fall falls jump jumps drop drops cuts cut hits hit deal deals risk risks impact growth pressure loss losses gain gains warning concerns concern outlook guidance outlook profit profits sales demand supply revenue earnings financial results quarter retirement retail tariffs tariff coal trade rates rate investment investments expansion partnership litigation sanctions outage strike recall upgrade downgrade approval customer customers supplier suppliers partner partners government country countries regulator industry sector group world economy economic international exclusive breaking report analysis reuters bloomberg yahoo associated times daily journal morningstar seeking alpha cnbc forbes insider media prediction forecast forecasts shares tech technology products product services key plans move moves years future reasons reason raises lowers million billion ceo cfo inc limited corp shares amid sparks boost boosts fears faces delays delay crisis ban woes business slump slowdown sector strong weak higher lower latest close open moves grows slows billion may all why how after here what big new first next vs').split(' '));
+const specificTopics = new Set(['export controls','supply chain','artificial intelligence','data center','semiconductors','smartphones','antitrust']);
+function searchTerm(term) {
+  const key=term.trim().toLowerCase();
+  return usableTerm(key) && !genericTerms.has(key) && (specificTopics.has(key) ||
+    /^(?:[A-Z]{2,10}|[A-Z][a-zA-Z0-9-]{2,31}|i[A-Z]\w+)$/.test(term));
+}
+const namedTopics = ['SK Hynix','MATCH Act','TSMC','Samsung','Micron','EUV','DUV','BIS','Intel',
+  'Nvidia','OpenAI','Microsoft','Apple','Amazon','Google','Foxconn','Qualcomm','Broadcom','ASML',
+  'AMD','Zeiss','Tokyo Electron','Applied Materials','SMIC','Nikon','Huawei','Commerce Department',
+  'European Commission','Federal Reserve','FTC','SEC','DOJ','export controls','export restrictions',
+  'lithography','chipmaking','HBM','DRAM','GPU','chip equipment',...specificTopics];
+const queryNoise = new Set('the this that new high low report news end major halt shortage usd eur gbp krw et est utc gmt inc ltd plc pdf rss xml html http api www cookies copyright ceo cfo eps yoy qoq more see sk match act hynix'.split(' '));
+
+function safeLead(item,term) {
+  const key=term.toLowerCase();
+  return /^[\p{L}\p{N} -]{2,55}$/u.test(term) && usableTerm(key) && !queryNoise.has(key)
+    && !mentions(item.name,term) && key!==item.ticker?.toLowerCase();
+}
+function queryTerms(item,article,entities=[]) {
+  const text=[article.title,article.snippet,article.summary,article.text].filter(Boolean).join(' ')
+    .replace(/\bsk[\s-]*hynix\b/gi,'SK Hynix');
+  const normalized=normalizeText(text);
+  const found=new Map();
+  const add=term=>{
+    if (safeLead(item,term)) found.set(term.toLowerCase(),term);
+  };
+  for (const term of [...namedTopics,...entities,...(item.countries||[])]) {
+    if (normalized.includes(normalizeText(term))) add(term);
+  }
+  for (const m of text.matchAll(/\b(?:supplier|customer|regulator|partners? with|partner|supplied by|supplies to|manufacturer|chipmaker|client)\s+([\p{L}][\p{L}\d-]{2,31})/giu)) {
+    if (/^\p{Lu}/u.test(m[1])) add(m[1]);
+  }
+  for (const m of text.matchAll(/\b([A-Z][\w-]{2,30})\s+(?:Corp(?:oration)?|Inc|Ltd|plc|Technologies|Semiconductor|Group)\b/g)) add(m[1]);
+  for(const match of text.matchAll(/\b(?:[A-Z]{2,8}\d{0,4}|[A-Za-z]+[a-z][A-Z][A-Za-z0-9]+|[A-Z]{2,6}-\d{2,5})\b/g)) {
+    add(match[0]);
+  }
+  return [...found.values()];
+}
+
+function searchQueue(item) {
+  const candidates=new Map(), seen=new Set(), attempted=new Set();
+  const prior=new Set((item.discovery?.searched || []).map(t=>t.toLowerCase()));
+  function offer(term,priority) {
+    if (!safeLead(item,term)) return;
+    const key=term.toLowerCase();
+    const entry=candidates.get(key) || {term,priority:0};
+    entry.priority+=priority;
+    candidates.set(key,entry);
+  }
+  function read(article,entities=[]) {
+    const key=canonicalLink(article.link || article.url) || article.title;
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    const direct=directMatch(item,[article.title,article.snippet,article.summary,article.text].join(' '));
+    for (const term of queryTerms(item,article,entities)) {
+      const priority=(direct?4:1)+(mentions(article.title||'',term)?3:0)+(namedTopics.includes(term)?2:0);
+      offer(term,priority);
+    }
+  }
+  function next() {
+    const choice=[...candidates.entries()].filter(([k])=>!attempted.has(k))
+      .sort(([a,x],[b,y])=>Number(prior.has(a))-Number(prior.has(b)) || y.priority-x.priority || a.localeCompare(b))[0];
+    if (!choice) return '';
+    attempted.add(choice[0]);
+    return choice[1].term;
+  }
+  return {read,next,offer,attempted};
+}
+
+function blockedArticle(raw) {
+  const key=canonicalLink(raw);
+  return !key ||
+    /\/(login|logout|sign-?in|sign-?up|subscribe|account|cart|checkout|privacy(-policy)?|cookies?|terms-of-use|careers|contact-us|sitemap)(?:\/|\?|$)|\.(pdf|jpg|png|svg|zip|mp4|mp3)(?:\?|$)/i.test(key);
+}
+function sourceUrl(raw) {
+  try {
+    const value=String(raw).trim();
+    const url=new URL(value.match(/^\[[^\]]*\]\((https?:\/\/.+)\)$/i)?.[1] || value);
+    if (!/^https?:$/.test(url.protocol) || url.username || url.password) return null;
+    url.hash='';
+    url.pathname=url.pathname.replace(/\/+$/,'');
+    for (const key of [...url.searchParams.keys()]) {
+      if (/^(utm_.*|preflang|fbclid|gclid|dclid|msclkid|ref|ref_src|mc_cid|mc_eid|srsltid)$/i.test(key)) url.searchParams.delete(key);
+    }
+    url.searchParams.sort();
+    return url;
+  } catch { return null; }
+}
+function canonicalLink(raw) {
+  const url=sourceUrl(raw);
+  return url ? url.host.replace(/^www\./,'')+url.pathname.replace(/\/+$/,'')+url.search : '';
+}
+function mentions(text,name) {
+  const token=normalizeText(name || '').trim();
+  return Boolean(token) && normalizeText(text).includes(' '+token+' ');
+}
+function directMatch(item,text) {
+  if (mentions(text,item.name)) return true;
+  const ticker=item.ticker;
+  if (!ticker) return false;
+  return ticker.length>2 ? mentions(text,ticker) : text.split(/[^\p{L}\p{N}]+/u).includes(ticker);
+}
+function anchorScore(item,title,snippet='',entities=[]) {
+  if (directMatch(item,title)) return 1;
+  if (directMatch(item,snippet)) return .8;
+  for (const entity of entities) {
+    if (mentions(title,entity) || mentions(snippet,entity)) return .6;
+  }
+  // A country alone is too broad. Require a confirmed country and industry together.
+  const text=title+' '+snippet;
+  if ((item.countries || []).some(country=>mentions(text,country)) &&
+      (item.tags || []).some(tag=>specificTopics.has(tag.toLowerCase()) && mentions(text,tag))) return .5;
+  return 0;
+}
+// Only explicit relationships in first-hop, company-anchored sources can extend the gate.
+function confirmedEntities(item,docs) {
+  const names=new Set();
+  for (const doc of docs) {
+    if (doc.followup || doc.hop>1) continue;
+    const text=doc.title+' '+(doc.snippet||'');
+    for (const m of text.matchAll(/\b(?:supplier|customer|partner|regulator|partners with|supplied by|supplies to)\s+([A-Z][\w-]{1,31})/gi)) {
+      const before=text.slice(0,m.index).split(/[.!?;:\n]/).pop().trim().replace(/['’]s$/,'');
+      if (directMatch(item,before.split(/\s+/).slice(-5).join(' ')) && searchTerm(m[1]) && !directMatch(item,m[1])) names.add(m[1]);
+    }
+  }
+  return [...names];
+}
+// Normalize monetary descriptions only for matching. Scoring still uses the original figures.
+const eventActions = new Map();
+for (const [type,terms] of Object.entries({
+  order:'order orders ordered ordering deal deals contract contracts buys buy buying purchase purchases purchased procures procurement sourcing supply supplies supplying booking books secures',
+  filing:'filing filings files filed disclosure discloses',
+  acquisition:'acquisition acquisitions acquires acquire takeover merger',
+  investment:'investment investments invests invest investing',
+  partnership:'partnership partners alliance collaboration',
+  earnings:'earnings profit profits results',
+  cancellation:'cancels cancelled canceled cancel scraps terminates',
+  shortage:'shortage shortages',
+  approval:'approval approves approved',
+  recall:'recall recalls recalled'
+})) for (const word of terms.split(' ')) eventActions.set(word,type);
+
+function eventProfile(item,event,entities) {
+  const title=(event.title||'').replace(/\s+[-|–—]\s+(Reuters|Bloomberg|CNBC|Yahoo Finance|AP News)$/i,'')
+    .replace(/\bSK[\s-]*hynix\b/gi,'Hynix')
+    .replace(/\b(?:usd|eur|krw|gbp|jpy|cny|euros?|dollars?|won|yen|yuan)\b|[$€£¥₩]/gi,' ')
+    .replace(/\b\d[\d,.]*\s*(?:trillion|billion|million|thousand|tn|bn|mn|mln|bln|[bmtk])?\b/gi,' ');
+  const words=normalizeText(title).trim().split(/\s+/);
+  const actions=words.map(t=>eventActions.get(t)).filter(Boolean);
+  const action=actions.includes('cancellation')?'cancellation':actions[0];
+  const target=new Set(normalizeText(item.name+' '+(item.ticker||'')).trim().split(' '));
+  const tokens=new Set(), partners=new Set(), products=new Set();
+  const names=new Set([...entities,...(item.countries||[])].map(t=>t.toLowerCase()));
+  const proper=new Set((title.match(/\b[A-Z][a-zA-Z0-9-]{2,}\b/g)||[]).map(t=>t.toLowerCase()));
+  for (let t of words) {
+    if (!t || /^(a|an|the|in|on|to|of|for|and|its|with|at|from|by|exclusive|reuters|s|as|worth|valued|new|report|reports|says|will|is|has|signs|signed|inks|lands|wins|places|placed|equipment|machines?|tools?|company|inc|corp|ltd)$/.test(t)) continue;
+    if (eventActions.has(t)) { tokens.add(eventActions.get(t)); continue; }
+    if (target.has(t)) { tokens.add('@target'); continue; }
+    if (/^(duv|euv|dram|hbm|gpu|cpu|nand|iphone|ipad)$/.test(t)) products.add(t);
+    if (/^(scanners?|lithography|chips?|semiconductors?|systems?|technology|memory|manufacturing|advanced|production|duv|euv|dram|hbm|gpu|cpu|nand|iphone|ipad|ai)$/.test(t)) {
+      tokens.add(t.replace(/s$/,''));
+      continue;
+    }
+    tokens.add(t);
+    if (names.has(t) || (proper.has(t) && usableTerm(t) && !eventActions.has(t))) partners.add(t);
+  }
+  return {tokens,partners,products,action,time:Date.parse(event.date)};
+}
+function intersects(a,b) {
+  for (const t of a) if (b.has(t)) return true;
+  return false;
+}
+function sameStory(a,b) {
+  if (a.action && b.action && a.action!==b.action) return false;
+  if (a.products.size && b.products.size && !intersects(a.products,b.products)) return false;
+  const partner=intersects(a.partners,b.partners);
+  if (a.partners.size && b.partners.size && !partner) return false;
+  const hours=Math.abs(a.time-b.time)/3600000;
+  if (a.action && a.action===b.action && partner && hours<=72) return true;
+  let common=0;
+  for (const token of a.tokens) if (b.tokens.has(token)) common++;
+  const union=a.tokens.size+b.tokens.size-common;
+  return common>0 && (common===union || (common>=3 && common/union>=.45));
+}
+function outlet(signal) {
+  return signal.branch?.find(b=>b.type==='Publisher')?.name || new URL(signal.link).hostname.replace(/^www\./,'');
+}
+function reportDomain(report) {
+  const direct=sourceUrl(report.link);
+  const publisher=sourceUrl(report.publisherUrl);
+  const host=(publisher || direct)?.hostname.replace(/\.$/,'') || '';
+  // A news aggregator's redirect URL does not identify an independent outlet.
+  if (!host || host==='news.google.com') return '';
+  const labels=host.split('.');
+  const compound=/\.(co|com|gov|net|org|edu|ac|go)\.[a-z]{2}$/.test(host);
+  return labels.slice(compound?-3:-2).join('.');
+}
+function reportTier(report,domain) {
+  if (/\.(gov|mil)$|\.(gov|go)\.[a-z]{2}$/.test(domain) || filingSignal(report)) return 'official';
+  if (report.tier) return report.tier;
+  return report.publisherUrl || report.branch?.some(b=>b.type==='Publisher' || b.type==='Headline') ? 'news' : 'web';
+}
+function corroboration(signal) {
+  const domains=new Map(), urls=new Set();
+  for (const source of [signal,...(signal.alsoReported || [])]) {
+    const url=canonicalLink(source.link);
+    const domain=reportDomain(source);
+    if (!url || !domain || urls.has(url) || domains.has(domain)) continue;
+    urls.add(url);
+    domains.set(domain,reportTier(source,domain));
+  }
+  const count=domains.size;
+  const bonus=new Set(domains.values()).size>=2 ? .15 : 0;
+  const base=Math.min(1.6,1+.25*Math.log2(Math.max(1,count)));
+  return {count,bonus,multiplier:Math.min(1.75,base+bonus)};
+}
+function effectiveCredibility(signal) {
+  return signal.credibility*(signal.corroboration || corroboration(signal)).multiplier;
+}
+function corroborationBadge(signal) {
+  const {count,bonus,multiplier}=signal.corroboration || corroboration(signal);
+  const label=count>1 ? 'Corroborated by '+count+' unique domains' : count ? '1 unique domain' : 'Publisher domain unknown';
+  const badge=element('small',label+' · Weight boost: '+multiplier.toFixed(2)+'x','freshness');
+  badge.title=bonus ? 'Includes a 0.15 cross-category bonus' : 'Each publisher domain counts once';
+  return badge;
+}
+function mergeCoverage(winner,other) {
+  const reports=winner.alsoReported || (winner.alsoReported=[]);
+  for (const report of [{title:other.title,link:other.link,outlet:outlet(other),publisherUrl:other.publisherUrl,tier:reportTier(other,reportDomain(other)),date:other.sourceDate || other.date},...(other.alsoReported||[])]) {
+    if (!canonicalLink(report.link) || canonicalLink(report.link)===canonicalLink(winner.link)) continue;
+    const published=Date.parse(report.date);
+    if (Number.isFinite(published) && (!Number.isFinite(Date.parse(winner.date)) || published>Date.parse(winner.date))) {
+      winner.sourceDate ??= winner.date || '';
+      winner.date=report.date;
+      winner.date_unknown=false;
+    }
+    const identity=r=>reportDomain(r) || (r.outlet || outlet(r)).toLowerCase();
+    if (identity(report)===identity(winner)) continue;
+    const i=reports.findIndex(r=>identity(r)===identity(report));
+    if (i<0) reports.push(report);
+    else if (published>Date.parse(reports[i].date)) reports[i]=report;
+  }
+}
+function filingSignal(s) {
+  return s.branch?.some(part=>part.type==='Filing') && /^https:\/\/www\.sec\.gov\/Archives\//i.test(s.link);
+}
+function uniqueSignals(item,events,entities=[]) {
+  const candidates=[];
+  for (const event of events) {
+    if (event.info || !Number.isFinite(event.direction)) continue;
+    const url=canonicalLink(event.link);
+    if (!url || blockedArticle(event.link)) continue;
+    const filing=filingSignal(event);
+    const relevance=filing ? 1 : anchorScore(item,event.title||'',event.snippet||'',entities);
+    if (!relevance) continue;
+    const copy={...event,relevance};
+    if (event.alsoReported) copy.alsoReported=[...event.alsoReported];
+    candidates.push({event:copy,url,filing,profile:eventProfile(item,event,entities)});
+  }
+  candidates.sort((a,b)=> b.event.credibility-a.event.credibility ||
+    ageInDays(a.event)-ageInDays(b.event) || b.event.relevance-a.event.relevance);
+  const kept=[], urls=new Map();
+  for (const c of candidates) {
+    const previous=urls.get(c.url);
+    if (previous) {
+      // Several SEC metrics from the same filing make one observation.
+      if (previous.filing && c.filing && previous.event.toolId===c.event.toolId) {
+        const e=previous.event;
+        const factors=new Map([...factorsFor(e),...factorsFor(c.event)].map(f=>[f.label,f]));
+        if (factors.size>factorsFor(e).length) {
+          e.factors=[...factors.values()];
+          e.direction=e.quantitative=mean(e.factors.map(f=>f.value));
+          e.term=e.factors.map(f=>f.label).join(', ');
+          e.title='SEC filing · '+(e.date || '').slice(0,10);
+          e.branch=e.branch.map(p=>p.type==='Metric'?{...p,name:'Financial metrics'}:p);
+        }
+      }
+      continue;
+    }
+    urls.set(c.url,c);
+    const match=kept.find(k=>!(c.filing && k.filing) && sameStory(k.profile,c.profile));
+    if (match) {
+      mergeCoverage(match.event,c.event);
+      continue;
+    }
+    kept.push(c);
+  }
+  return kept.map(c=>c.event);
+}
+function rankedSignals(item,index=scoreIndex()) {
+  const all=item.liveResults || [];
+  const eligible=item.scoreVersion===5 ? all : uniqueSignals(item,all,confirmedEntities(item,all));
+  const rank=s=>(s.relevance || 1)*freshness(s,index);
+  const visible=eligible.filter(s=>freshness(s,index)>=.05).sort((a,b)=>rank(b)-rank(a));
+  return {visible,excluded:eligible.length-visible.length};
+}
+
 function usableTerm(term) {
-  return !fillerTerms.has(term.toLowerCase()) && !/^\d+$/.test(term);
+  return !genericTerms.has(term.toLowerCase()) && !fillerTerms.has(term.toLowerCase()) && !/^\d+$/.test(term);
 }
 function discoverTerms(item, text) {
   const ignored = new Set(('the and what why with this that into for from says first more after before over about their new has its shares stock stocks news market markets company investor investors relations reports financial results quarter earnings annual year fiscal billion million today latest update global business search home contact press release price announces will could should how can here are may june july march april august september october november december january february monday tuesday wednesday thursday friday inc ltd corp plc ceo cfo '+item.name+' '+(item.ticker||'')).toLowerCase().split(/\s+/));
@@ -492,10 +791,10 @@ function discoveryIndex(item, events, headlines, selected) {
   const records = new Map();
   const bodies = new Map();
   for (const e of [...events,...headlines.slice(0,70),...(item.discovery?.records ?? [])]) {
-    if (!active.has(e.toolId) || !e.link || !e.title || records.has(e.link)) continue;
+    if (!canonicalLink(e.link) || !active.has(e.toolId) || !e.link || !e.title || records.has(e.link)) continue;
     const seed = e.seed || e.branch?.[0]?.url;
     if (e.toolId==='company-links' && !item.links.includes(seed)) continue;
-    const publisher = e.publisher || (e.branch?.[1]?.type==='Publisher' ? e.branch[1].name : '');
+    const publisher = e.publisher || e.branch?.find(part=>part.type==='Publisher')?.name || '';
     const site = publisher || new URL(e.link).hostname.replace(/^www\./,'');
     const text = e.title+' '+(e.text||'').slice(0,5000);
     const terms = [...(e.terms || discoverTerms(item,text))];
@@ -509,7 +808,7 @@ function discoveryIndex(item, events, headlines, selected) {
     }
     bodies.set(e.link,body);
     records.set(e.link,{title:e.title,link:e.link,site:e.site||site,terms,date:e.date,toolId:e.toolId,
-      seed,publicNews:Boolean(e.publicNews || e.branch?.[1]?.type==='Publisher')});
+      seed,publicNews:Boolean(e.publicNews || publisher)});
     if (records.size>=140) break;
   }
   // Recheck other sites with the new vocabulary, including lower-case mentions.
@@ -538,6 +837,7 @@ function relationTree(item, nodes, events) {
   }
   const index = new Map();
   for (const r of records) {
+    if (!current.has(r.link)) continue;
     if (r.toolId==='company-links' && !item.links.includes(r.seed)) continue;
     for (const term of r.terms.filter(usableTerm)) {
       const key = term.toLowerCase();
@@ -603,7 +903,7 @@ function relationTree(item, nodes, events) {
   nodes.push(group,...linked);
 }
 
-function buildTree(item, includeRelations=true) {
+function buildTree(item, includeRelations=true, index=scoreIndex()) {
   const root = { name: item.name, type: 'Company', level: 0, children: [] };
   const nodes = [root];
   function child(parent, name, type, url) {
@@ -618,7 +918,9 @@ function buildTree(item, includeRelations=true) {
   }
 
   const events = [];
-  for (const signal of item.liveResults ?? []) {
+  const {visible,excluded}=rankedSignals(item,index);
+  root.excluded=excluded;
+  for (const signal of visible) {
     if (signal.info || !Number.isFinite(signal.direction)) continue;
     let parent = root;
     let path = 'root';
@@ -627,9 +929,9 @@ function buildTree(item, includeRelations=true) {
       parent = child(parent, feedName || part.name, part.type, part.url);
       path += '/' + (parent.url || parent.name);
     }
-    events.push({ ...signal, path, depth: parent.level });
+    events.push({ ...signal, corroboration:corroboration(signal), path, depth: parent.level });
   }
-  scoreTree(root, events, scoreIndex());
+  scoreTree(root, events, index);
   if (includeRelations) { relationTree(item,nodes,events); return scoredBranches(root); }
   return nodes;
 }
@@ -644,11 +946,16 @@ function evidenceLink(signal) {
   return link;
 }
 
-function renderSources(item) {
-  const signals = (item.liveResults || []).filter(s => !s.info && Number.isFinite(s.direction));
+function renderSources(item,signals) {
+  const errors=[...new Set((item.sourceChecks?.requestErrors || []).map(message=>
+    message.replace(/^(https?:\/\/[^/]+)\/.* · Host blocked or rate limited$/, '$1 · Host blocked or rate limited')
+  ))];
+  byId('requestLog').hidden=!errors.length;
+  byId('requestSummary').textContent='Failed or skipped requests ('+errors.length+')';
+  byId('requestList').replaceChildren(...errors.map(message=>element('li',message)));
   byId('evidence').hidden = !signals.length;
   byId('evidenceSummary').textContent = 'Evidence · ' + signals.length + ' scored signals';
-  byId('signalList').replaceChildren(...signals.sort((a,b) => ageInDays(a)-ageInDays(b)).map(s => {
+  byId('signalList').replaceChildren(...signals.map(s => {
     const row = element('li','');
     row.append(evidenceLink(s), freshnessBadge(s));
     return row;
@@ -733,11 +1040,14 @@ function renderDetail(item) {
   inspector.hidden = true;
   const nodes = buildTree(item);
   const depthValue = item.depth ?? 2;
+  const {signals,excluded}=nodes[0];
+  reviewUI.display(item,nodes[0]);
   byId('scoreMode').textContent = item.liveResults?.length ?
-    (item.cached ? 'Cached evidence · ' : 'Last sweep · ') + item.liveResults.filter(s=>!s.info).length + ' scored signals · ' + new Set(item.liveResults.filter(e=>!e.info).map(e=>e.link)).size + ' source links' :
+    (item.cached ? 'Cached evidence · ' : 'Last sweep · ') + signals.length + ' scored signals · ' + new Set(signals.map(e=>e.link)).size + ' source links' :
     'Run Sweep to find scored matches';
   const shared = nodes.filter(n=>n.type==='Shared term');
   const deepest = nodes.filter(n=>!n.factor).reduce((m,n)=>Math.max(m,n.level),0);
+  if(excluded) byId('scoreMode').textContent+=' · '+excluded+' stale signal'+(excluded===1?'':'s')+' excluded';
   const searched = (item.discovery?.latest ?? []).filter(usableTerm);
   byId('scoreMode').textContent += ' · '+shared.length+' shared terms · '+deepest+' levels';
   if (searched.length) byId('scoreMode').textContent += ' · Searched '+searched.slice(0,4).join(', ')+(searched.length>4?' +'+(searched.length-4)+' more':'');
@@ -752,13 +1062,14 @@ function renderDetail(item) {
   byId('score').replaceChildren(element('strong', nodes[0].score ?? '—', ratingFor(nodes[0].score)), element('span', ' / 100 '),
     element('span', changeLabel(change), direction));
   const empty=!Number.isFinite(nodes[0].score);
+  byId('emptyTree').textContent=excluded?'All signals are stale in this timeframe. Try a longer timeframe.':'No scored matches. Check the sources below or run a sweep.';
   byId('emptyTree').hidden=!empty;
   tree.hidden=empty;
   canvas.querySelector('.zoom-tools').hidden=empty;
   if (!empty) drawTree(nodes[0],item);
   else { cancelAnimationFrame(animation); scene=null; scenes=null; }
   inspector.hidden = true;
-  renderSources(item);
+  renderSources(item,nodes[0].signals);
   run.disabled = Boolean(activeSweep);
   byId('progress').hidden = activeSweep !== item.id;
   sweepDepth.value = depthValue;
@@ -834,6 +1145,7 @@ async function fetchQuote(item, signal) {
 
 async function sweep(item) {
   if (activeSweep) return;
+  const reviewConsent=reviewUI.consent();
   quoteRequest?.abort();
   activeSweep = item.id;
   sweepController = new AbortController();
@@ -865,13 +1177,7 @@ async function sweep(item) {
   let message = 'Company changed. Run the sweep again.';
   if(signal.aborted || !sourceChecks) message = signal.aborted ? 'Sweep stopped. Previous results kept.' : 'Sweep failed. Previous results kept.';
   else if (current === item) {
-    const seen=new Set();
-    const events = sourceChecks.results.flatMap(result => result.events).filter(e=>{
-      const key=JSON.stringify([e.link,e.title,e.term,e.toolId]);
-      if(seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    });
+    const events = sourceChecks.results.flatMap(result => result.events);
     const failures = sourceChecks.results.reduce((sum, result) => sum + result.failures, 0);
     const pagesFailed = sourceChecks.results.reduce((sum,r)=>sum+(r.pageFailures || 0),0);
     for (const result of sourceChecks.results) {
@@ -881,26 +1187,28 @@ async function sweep(item) {
     }
     const offline = sourceChecks.results.length && sourceChecks.results.every(result => result.unavailable);
     const cached = Boolean(offline && item.liveResults?.length);
-    const liveResults = cached ? item.liveResults : events.filter(e=>!e.info).map(({text,...signal})=>signal);
     scoreTime = Date.now();
-    const root = buildTree({ ...item, liveResults },false)[0];
-    const signals = root.signals;
-    const scores = lambdas.map((_, index) => scoreTree(root, signals, index).score);
-    const previous = item.scoreVersion===2 && item.liveResults?.some(e=>!e.info) && liveResults.some(e=>!e.info) ? item.scores : null;
+    const liveResults = cached ? (item.scoreVersion===5 ? item.liveResults : uniqueSignals(target,item.liveResults,confirmedEntities(target,item.liveResults)))
+      : events.filter(e=>!e.info).map(({text,...signal})=>signal);
+    const scoredItem={...target,liveResults,scoreVersion:5};
+    const scores=lambdas.map((_,i)=>buildTree(scoredItem,false,i)[0].score);
+    const previous = item.scoreVersion===5 ? item.scores : null;
     const updated = {
-      ...item, ticker, scoreVersion:2, ...result, sourceChecks, discovery: cached ? item.discovery : discovery, demo: false, annual: false, liveResults, events: [],
+      ...item, ticker, scoreVersion:5, ...result, sourceChecks, discovery: cached ? item.discovery : discovery, demo: false, annual: false, liveResults, events: [],
       scores, score: scores[0], lastSweepAt: Date.now(), evidenceAt: cached ? item.evidenceAt : Date.now(),
       previousSweepAt: item.lastSweepAt ?? null, previousScores: previous ?? null, cached
     };
     message = persist(companies.map(entry => entry === item ? updated : entry))
       ? 'Complete · '+sourceChecks.pages+' pages read · '+sourceChecks.searches+' follow-up searches · ' + (result.quoted ? 'Market quote' : 'Quote unavailable') +
-        (cached ? ' · Retained prior evidence' : ' · ' + events.filter(e=>!e.info).length + ' scored signals · ' + events.filter(e=>e.info).length + ' unscored pages') +
+        (cached ? ' · Retained prior evidence' : ' · ' + rankedSignals(scoredItem).visible.length + ' active signals') +
         (failures>pagesFailed ? ' · Unavailable feeds: ' + (failures-pagesFailed) : '') + (pagesFailed ? ' · Failed page requests: '+pagesFailed : '') + (!sourceChecks.results.length ? ' · No sweepers equipped' : '')
       : 'Could not save the sweep. Check browser storage.';
   }
   if (message.startsWith('Complete')) {
     if (!recordRuns(sourceChecks.results, item.depth ?? 2)) message += ' · Could not save run statistics';
     renderTable();
+    const completed=companies.find(c=>c.id===item.id);
+    if (completed && !completed.cached) reviewUI.submit(completed,reviewConsent);
   }
   activeSweep = null;
   sweepDepth.disabled = false;
@@ -1296,8 +1604,95 @@ const isSec=url=>url.replace(/\/$/,'')===secFeed.slice(0,-1);
 const isNews=url=>url.replace(/\/$/,'')===newsFeed;
 const isFeed=url=>isSec(url)||isNews(url);
 
+function articleText(value) {
+  let text=String(value||'');
+  for (let pass=0;pass<2;pass++) {
+    text=text.replace(/<[^>]+>/g,' ').replace(/&(nbsp|amp|lt|gt|quot|apos|#x[\da-f]+|#\d+);/gi,(_,code)=>{
+      const named={nbsp:' ',amp:'&',lt:'<',gt:'>',quot:'"',apos:"'"};
+      if (code[0]!=='#') return named[code.toLowerCase()];
+      const n=code[1].toLowerCase()==='x'?parseInt(code.slice(2),16):Number(code.slice(1));
+      return n<=0x10ffff?String.fromCodePoint(n):' ';
+    });
+  }
+  return text.replace(/\s+/g,' ').trim();
+}
+function articleExcerpt(title,content,publisher) {
+  const heading=articleText(title);
+  let excerpt=articleText(content);
+  if (heading && excerpt.toLowerCase().startsWith(heading.toLowerCase())) {
+    excerpt=excerpt.slice(heading.length).replace(/^[\s.:|—–-]+/,'');
+    if (excerpt.length<80 && (!publisher || normalizeText(excerpt)===normalizeText(publisher))) return '';
+  }
+  return excerpt.slice(0,420);
+}
+
+async function readArticles(item,results,selected,readPages,priorLimits,signal,onProgress,errors) {
+  const pending=new Map();
+  for (const result of results) {
+    const tool=selected.find(t=>t.id===result.id);
+    for (const event of result.events) {
+      if (!event.needsArticle) continue;
+      delete event.needsArticle;
+      const key=canonicalLink(event.link);
+      if (!key) continue;
+      if (!pending.has(key)) pending.set(key,[]);
+      pending.get(key).push({event,tool});
+    }
+  }
+  let pages=0;
+  const jobs=[...pending.keys()].filter(k=>!readPages.has(k));
+  const destinations=new Map();
+  async function batch(tasks,publisherLookup) {
+    if (!tasks.length) return;
+    signal?.throwIfAborted();
+    onProgress?.({stage:(publisherLookup?'Matching publisher headlines':'Reading article bodies')+' · '+tasks.length+' links'});
+    await readCustomSites({...item,depth:1,articleBatch:true,priorLimits,publisherLookup},tasks,msg=>{
+      if (msg.type==='page' && msg.body_text) readPages.set(jobs[Number(msg.toolId)],msg);
+      if (msg.type==='destination') destinations.set(msg.index,msg.url);
+      if (msg.type==='done') { pages+=msg.pages||0; priorLimits=msg.limits||priorLimits; }
+      if (msg.type==='error' && msg.message) errors.push(msg.message);
+    },[],signal);
+  }
+  await batch(jobs.map((k,i)=>({toolId:String(i),urls:[pending.get(k)[0].event.link]})));
+  // Some Google News URLs serve a JS landing page instead of an HTTP redirect.
+  // Only use a publisher link when its anchor or slug matches the article.
+  const publishers=new Map(),lookup={};
+  jobs.forEach((k,i)=>{
+    const e=pending.get(k)[0].event;
+    const publisher=sourceUrl(e.publisherUrl);
+    if (readPages.has(k) || !publisher || sourceUrl(e.link)?.hostname!=='news.google.com') return;
+    if (!publishers.has(publisher.origin)) publishers.set(publisher.origin,String(publishers.size));
+    const id=publishers.get(publisher.origin);
+    (lookup[id]??={})[i]=e.title;
+  });
+  await batch([...publishers].map(([url,toolId])=>({toolId,urls:[url]})),lookup);
+  await batch([...destinations].map(([toolId,url])=>({toolId,urls:[url]})));
+  for (const [key,entries] of pending) {
+    const page=readPages.get(key);
+    for (const {event,tool} of entries) {
+      const body=articleText(page?.body_text);
+      event.body_text=body && normalizeText(body)!==normalizeText(event.title)?body:'';
+      event.content_source=event.body_text?'full_text':'headline_only';
+      if (event.body_text) {
+        event.link=page.url;
+        event.text=event.body_text;
+        if (event.date_unknown && page.date) Object.assign(event,signalDate(page.date));
+      }
+      const text=event.title+'. '+(event.body_text||event.snippet||'');
+      const hits=headlineHits(text.replace(/\b(?:revenue|free cash flow|gdp) growth\b/gi,''),tool.words);
+      const metrics=matchMetrics({text},tool.metrics);
+      const qualitative=mean(hits.map(h=>h.weight)),quantitative=mean(metrics.map(m=>m.value));
+      const direction=blend(qualitative,quantitative);
+      Object.assign(event,{direction,qualitative,quantitative,info:direction==null,factors:factors(hits,metrics),
+        term:[...hits,...metrics].map(h=>h.term+' ('+(h.weight??h.value)+')').join(', ')});
+    }
+  }
+  return pages;
+}
+
 async function readCustomSites(item, tasks, onEvent, selected, signal) {
   const map = new Map();
+  const entities = new Set();
   if (!tasks.length) return map;
 
   const ensure = toolId => {
@@ -1309,7 +1704,11 @@ async function readCustomSites(item, tasks, onEvent, selected, signal) {
     const response = await fetch(API_BASE + '/crawl', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      signal, body: JSON.stringify({ depth: item.depth ?? 2, tasks, visited:item.discovery?.visited || [] })
+      signal, body: JSON.stringify({
+        depth:item.depth ?? 2, tasks, company:item.name, ticker:item.ticker,priorLimits:item.priorLimits,publisherLookup:item.publisherLookup,
+        entities:confirmedEntities(item,item.liveResults || []),
+        visited:item.discovery?.visited || []
+      })
     });
     if (!response.ok || !response.body) {
       throw new Error('Crawl server returned ' + response.status);
@@ -1331,8 +1730,11 @@ async function readCustomSites(item, tasks, onEvent, selected, signal) {
         let msg;
         try { msg = JSON.parse(line); } catch { continue; }
         onEvent?.(msg);
+        if (item.articleBatch) continue;
 
-        if (msg.type === 'page') {
+        if (msg.type === 'done') {
+          for (const [id,reason] of Object.entries(msg.skippedSeeds || {})) ensure(id).skipped=reason;
+        } else if (msg.type === 'page') {
           if (!/^https?:\/\//i.test(msg.url)) continue;
           const entry = ensure(msg.toolId);
           entry.seconds += msg.seconds || 0;
@@ -1340,7 +1742,13 @@ async function readCustomSites(item, tasks, onEvent, selected, signal) {
           const tool = selected.find(t=>t.batchId===msg.toolId);
           const custom = tool.custom ? tool.seedUrl : null;
           if (custom && !entry.matches.includes(custom)) entry.matches.push(custom);
-          const body = [msg.title,msg.text || msg.summary].filter(Boolean).join('. ');
+          const text=(msg.text||'').replace(/^Linked from [^\n]+\n+/,'');
+          const snippet=articleExcerpt(msg.title,msg.summary||text);
+          const hop=msg.hop || 1;
+          const doc={title:msg.title||'',snippet,hop};
+          if(hop===1) for(const entity of confirmedEntities(item,[doc])) entities.add(entity);
+          if (blockedArticle(msg.url) || !anchorScore(item,doc.title,snippet,entities)) continue;
+          const body = [doc.title,msg.body_text || (msg.kind==='headline'?snippet:text)].join('. ');
           const hits = headlineHits(body.replace(/\b(?:revenue|free cash flow|gdp) growth\b/gi,''),tool.words);
           const records = msg.data ? feedRecords(JSON.stringify(msg.data)) : [{text:body}];
           const metrics = records.flatMap(record=>matchMetrics(record,tool.metrics));
@@ -1357,7 +1765,8 @@ async function readCustomSites(item, tasks, onEvent, selected, signal) {
             title: msg.title || msg.url,
             link: msg.url,
             ...signalDate(msg.date),
-            text: msg.text || msg.summary || '',
+            snippet, hop, origin:tool.seedUrl, text: text || snippet,
+            body_text:msg.body_text||'',content_source:msg.content_source||'headline_only',needsArticle:msg.kind==='headline',
             tool:tool.name,toolId:tool.id,factors:factors(hits,metrics),term:term || 'No weighted matches',
             direction,qualitative,quantitative,intensity:.5,credibility:tool.credibility,
             info: direction == null
@@ -1379,11 +1788,14 @@ async function readCustomSites(item, tasks, onEvent, selected, signal) {
 function sweepBudget(level,selected,links) {
   const extra=Math.max(0, Math.min(100, Math.trunc(level||2))-1);
   const urls=selected.flatMap(t=>t.urls);
-  return {pages:links || urls.some(u=>!isFeed(u)) ? 4*extra : 0, news:urls.some(isNews) ? extra : 0};
+  return {pages:links || urls.some(u=>!isFeed(u)) ? 4*extra : 0, news:extra && (links || urls.length) ? 2*(extra+1) : 0};
 }
 async function checkSources(item, onProgress, signal) {
   signal?.throwIfAborted();
-  let pages=0, visited=item.discovery?.visited || [];
+  const requestErrors=[];
+  scoreTime=Date.now();
+  let pages=0, visited=item.discovery?.visited || [], priorLimits;
+  const readPages=new Map();
   const selected = tools.filter(tool => equipped(item).includes(tool.id));
   if (item.links.length) {
     const merge = (key,preferred) => {
@@ -1399,6 +1811,14 @@ async function checkSources(item, onProgress, signal) {
       words:selected.length?merge('words','news-live'):headlineDefaults(presetWords()),
       metrics:selected.length?merge('metrics','sec-live'):presetMetrics()});
   }
+  const budget=sweepBudget(item.depth,selected,item.links.length);
+  const queue=searchQueue(item);
+  // Keep the equipped weights when using RSS to supplement ordinary URLs.
+  if (budget.news && !selected.some(t=>t.urls.some(isNews))) {
+    const source=selected[0];
+    selected.push({...source,id:'rss-discovery',name:'RSS discovery',custom:false,urls:[newsFeed],
+      credibility:Math.min(.8,source.credibility)});
+  }
   let specialDone = 0;
   let specialTotal = 0;
   const tasks = [];
@@ -1406,7 +1826,6 @@ async function checkSources(item, onProgress, signal) {
     const urls = [];
     for (const url of tool.urls) {
       if (isFeed(url)) specialTotal++;
-      else if (tool.custom && selected.some(t=>!t.custom && t.urls.includes(url))) continue;
       else urls.push(url);
     }
     if (urls.length) tasks.push({ toolId: tool.id, urls });
@@ -1426,7 +1845,11 @@ async function checkSources(item, onProgress, signal) {
       const batch = seeds.map((t,j)=>({...t,toolId:String(j)}));
       const owners = batch.map((t,j)=>({...selected.find(tool=>tool.id===seeds[j].toolId),seedUrl:t.urls[0],batchId:t.toolId}));
       const part = await readCustomSites(item, batch, message => {
-    if (message.type === 'done') {
+    if (message.type === 'page') {
+      if (message.body_text) readPages.set(canonicalLink(message.url),message);
+      queue.read(message);
+    } else if (message.type === 'done') {
+      priorLimits=message.limits;
       pages=message.pages;
       const recent=new Set(message.visited||[]);
       visited=[...visited.filter(key=>!recent.has(key)),...recent].slice(-4000);
@@ -1436,6 +1859,7 @@ async function checkSources(item, onProgress, signal) {
       stage = message.stage || stage;
       report();
     } else if (message.type === 'error' && message.message) {
+      requestErrors.push(message.message);
       stage = message.message;
       report();
     }
@@ -1444,7 +1868,7 @@ async function checkSources(item, onProgress, signal) {
         const owner = owners[Number(key)];
         const id = owner.id;
         const count=entry.events.filter(e=>!e.info).length;
-        entry.checks=[{url:owner.seedUrl,status:count ? count+' scored' : entry.events.length ? 'No weighted matches' : 'Unavailable'}];
+        entry.checks=[{url:owner.seedUrl,skipped:entry.skipped,status:entry.skipped || (count ? count+' scored' : entry.events.length || !entry.failures ? 'No weighted matches' : 'Unavailable')}];
         if (!all.has(id)) all.set(id,entry);
         else {
           const combined=all.get(id);
@@ -1460,7 +1884,7 @@ async function checkSources(item, onProgress, signal) {
   })();
   const results = await Promise.all(selected.map(async tool => {
     const urls=tool.urls.filter(isFeed);
-    const result=await runTool({...tool,urls},item,'',signal);
+    const result=await runTool({...tool,urls},item,'',signal,[],queue.read);
     specialDone+=urls.length;
     report();
     return result;
@@ -1478,7 +1902,7 @@ async function checkSources(item, onProgress, signal) {
       result.failures += extra.failures;
       result.seconds += extra.seconds;
     }
-    result.unavailable = tool.urls.length > 0 && result.events.length === 0 && result.failures > 0;
+    result.unavailable = result.checks.length>0 && result.checks.every(c=>c.error || c.status==='Unavailable');
   }
   if (crawlTotal) {
     crawlDone = crawlTotal;
@@ -1486,74 +1910,72 @@ async function checkSources(item, onProgress, signal) {
   }
   const news = selected.find(t=>t.urls.some(isNews));
   const headlines = results.flatMap(r=>r.headlines || []);
+  const docs=results.flatMap(r=>r.events).concat(headlines);
+  const entities=confirmedEntities(item,docs);
+  for(const r of results) for(const c of r.checks) {
+    if (c.error) requestErrors.push(r.name+' · '+c.error);
+  }
   const prior = item.discovery?.searched || [];
-  const initial = discoveryIndex(item,results.flatMap(r=>r.events),headlines,selected);
-  const counts = new Map();
-  for (const doc of initial.filter(d=>d.publicNews)) {
-    for (const term of doc.terms.filter(usableTerm)) {
-      const key = term.toLowerCase();
-      counts.set(key,(counts.get(key)||0)+1);
+  for (const doc of docs) queue.read(doc,entities);
+  for (const doc of item.discovery?.records || []) {
+    if (selected.some(t=>t.id===doc.toolId)) {
+      for(const term of queryTerms(item,doc,entities)) queue.offer(term,.25);
     }
   }
+  for (const term of entities) queue.offer(term,2);
+  for (const term of item.countries || []) queue.offer(term,.1);
+  for (const term of item.tags || []) if (namedTopics.some(t=>t.toLowerCase()===term.toLowerCase())) queue.offer(term,.1);
   const searched = [];
-  const attempted = new Set();
-  const budget=sweepBudget(item.depth,selected,item.links.length);
-  if (news && (item.ticker || item.name) && budget.news) {
+  if (news && item.name && budget.news && !results.some(r=>r.checks.some(c=>isNews(c.url) && c.blocked))) {
     const target = results.find(r=>r.id===news.id);
-    const titles = new Set(target.events.map(e=>normalizeText(e.title)));
-    const urls = new Set(target.events.map(e=>e.link));
-    const previous = new Set(prior);
-    while (attempted.size<budget.news) {
+    while (searched.length<budget.news) {
       signal?.throwIfAborted();
-      const term=[...counts.keys()].filter(t=>!previous.has(t) && !attempted.has(t) && /^[\p{L}\p{N} -]{2,55}$/u.test(t))
-        .sort((a,b)=>counts.get(b)-counts.get(a))[0];
+      const term=queue.next();
       if (!term) break;
-      attempted.add(term);
-      onProgress?.({stage:'News search '+attempted.size+' of up to '+budget.news+' · '+term});
-      const extra = await runTool({...news,urls:[newsFeed]},item,term,signal);
+      onProgress?.({stage:'News search '+(searched.length+1)+' of up to '+budget.news+' · "'+item.name+'" "'+term+'"'});
+      const extra=await runTool({...news,urls:[newsFeed]},item,term,signal,entities,queue.read);
       signal?.throwIfAborted();
       target.seconds+=extra.seconds;
       target.failures+=extra.failures;
-      if (extra.unavailable) continue;
+      if (extra.unavailable) {
+        requestErrors.push('News · '+term+' · '+(extra.checks[0]?.error||'Unavailable'));
+        if (extra.checks[0]?.blocked) break;
+        continue;
+      }
+      target.unavailable=false;
       searched.push(term);
-      for (const article of extra.headlines) {
-        for(const word of discoverTerms(item,article.title).filter(usableTerm)){
-          const key=word.toLowerCase();
-          counts.set(key,(counts.get(key)||0)+1);
-        }
-      }
+      for (const article of extra.headlines) queue.read(article,entities);
       headlines.unshift(...extra.headlines.slice(0,15));
-      for (const e of extra.events) {
-        const key = normalizeText(e.title);
-        if (titles.has(key) || urls.has(e.link)) continue;
-        urls.add(e.link);
-        titles.add(key);
-        target.events.push({...e,followup:term});
-      }
+      for (const e of extra.events) target.events.push({...e,followup:term});
     }
   }
   if (news && budget.news) {
     const target=results.find(r=>r.id===news.id);
-    const titles=new Set(target.events.map(e=>normalizeText(e.title)));
+
     for (const priorEvent of item.liveResults || []) {
-      if (!priorEvent.followup || priorEvent.toolId!==news.id || titles.has(normalizeText(priorEvent.title))) continue;
+      if (!priorEvent.followup || priorEvent.toolId!==news.id || !usableTerm(priorEvent.followup) || !anchorScore(item,priorEvent.title,priorEvent.snippet,entities)) continue;
       const age=ageInDays(priorEvent, Date.now());
       if (!priorEvent.date || age>60) continue;
-      const hits=headlineHits(priorEvent.title,news.words);
-      const metrics=matchMetrics({text:priorEvent.title},news.metrics);
+      const priorText=priorEvent.title+'. '+(priorEvent.body_text||articleExcerpt(priorEvent.title,priorEvent.snippet));
+      const hits=headlineHits(priorText,news.words);
+      const metrics=matchMetrics({text:priorText},news.metrics);
       const qualitative=mean(hits.map(h=>h.weight)),quantitative=mean(metrics.map(m=>m.value));
       const direction=blend(qualitative,quantitative);
       if(direction==null) continue;
       const term=[...hits,...metrics].map(h=>h.term+' ('+(h.weight??h.value)+')').join(', ');
       target.events.push({...priorEvent,factors:factors(hits,metrics),term,age,direction,qualitative,quantitative,credibility:news.credibility});
     }
-    target.events=target.events.filter(e=>!e.followup).concat(target.events.filter(e=>e.followup).slice(0,40));
   }
+  pages+=await readArticles(item,results,selected,readPages,priorLimits,signal,onProgress,requestErrors);
+  signal?.throwIfAborted();
+  const retained=uniqueSignals(item,results.flatMap(r=>r.events),entities);
   for (const r of results) {
     delete r.headlines;
-    for(const c of r.checks) if(isNews(c.url)) {
-      const count=r.events.filter(e=>e.branch[1]?.type==='Publisher').length;
-      if(count) c.status=count+' scored';
+    r.events=retained.filter(e=>e.toolId===r.id);
+    for(const c of r.checks) {
+      if (c.skipped || c.error || c.status==='Unavailable' || c.status.startsWith('No unique')) continue;
+      const count=r.events.filter(e=>e.origin===c.url || (!e.origin && isNews(c.url) && e.followup)).length;
+      c.status=count ? count+' unique matches' : 'No unique matches';
     }
   }
   const customResult=results.find(r=>r.id==='company-links');
@@ -1562,9 +1984,9 @@ async function checkSources(item, onProgress, signal) {
     const other=results.find(r=>r.checks.some(c=>c.url===url));
     customResult.checks.push({url,status:other?'Also in '+other.name:'Unavailable'});
   }
-  const discovery = {records:discoveryIndex(item,results.flatMap(r=>r.events),headlines,selected),
-    visited,searched:[...prior,...searched].slice(-2000),latest:searched};
-  return { links: [...item.links], simulated: [], results, discovery, pages, searches:attempted.size };
+  const discovery = {records:discoveryIndex(item,retained,headlines,selected),
+    visited,searched:[...new Set([...prior,...searched].map(t=>t.toLowerCase()))].slice(-2000),latest:searched};
+  return { links: [...item.links], simulated: [], results, discovery, pages, requestErrors:[...new Set(requestErrors)], searches:searched.length };
 }
 
 function presetMetrics() {
@@ -1603,7 +2025,7 @@ function currentChange(item) {
   return period.selectedIndex > 0 ? null : lastSweepChange(item);
 }
 function lastSweepChange(item) {
-  if (!item.previousScores || !item.scores || !item.liveResults?.some(signal => !signal.info)) return null;
+  if (!Number.isFinite(item.previousScores?.[0]) || !Number.isFinite(item.scores?.[0]) || !item.liveResults?.some(signal => !signal.info)) return null;
   return item.scores[0] - item.previousScores[0];
 }
 function scoreTree(root, events, index) {
@@ -1621,6 +2043,7 @@ function scoreTree(root, events, index) {
       node.size += child.size;
       node.signals.push(...child.signals);
     }
+    node.signals.sort((a,b)=>b.relevance*freshness(b,index)-a.relevance*freshness(a,index));
     const scored = node.signals.filter(signal => !signal.info);
     if (!scored.length) {
       node.score = null;
@@ -1638,7 +2061,7 @@ function scoreTree(root, events, index) {
     for (const signal of scored) {
       const timeWeight = freshness(signal,index,youngest);
       const depthWeight = 1 / (1 + .5 * signal.depth);
-      const weight = signal.intensity * signal.credibility * depthWeight * timeWeight;
+      const weight = signal.intensity * effectiveCredibility(signal) * depthWeight * timeWeight;
       numerator += signal.direction * weight;
       denominator += weight;
       const legacy = !('qualitative' in signal) && !('quantitative' in signal);
@@ -1663,7 +2086,7 @@ function scoreTree(root, events, index) {
 function showBreakdown(node) {
   const info=byId('info');
   const youngest=node.signals.reduce((min,s)=>Math.min(min,ageInDays(s)),Infinity);
-  const mass=s=>s.intensity*s.credibility*freshness(s,scoreIndex(),youngest)/(1+.5*s.depth);
+  const mass=s=>s.intensity*effectiveCredibility(s)*freshness(s,scoreIndex(),youngest)/(1+.5*s.depth);
   const ranked=[...node.signals].sort((a,b)=>Math.abs(b.direction*mass(b))-Math.abs(a.direction*mass(a)));
   const largest=ranked.find(s=>node.score===50 || Math.sign(s.direction)===Math.sign(node.score-50)) || ranked[0];
   const parts=node.factor?[node.factor]:factorsFor(largest);
@@ -1683,11 +2106,26 @@ function showBreakdown(node) {
   info.append(element('p',reason+' '+(node.factor ? names : 'Main driver · '+largest.tool+' · '+(names||largest.term))));
   if (node.type==='Shared term') info.append(element('p','The rating comes from matching sources. The shared term connects them.'));
   if (!node.factor) info.append(element('p','Words '+(node.qualitative==null?'—':signed(node.qualitative))+' · Stats '+(node.quantitative==null?'—':signed(node.quantitative))+' · '+ranked.length+' scored '+(ranked.length===1?'signal':'signals')));
-  info.append(evidenceLink(largest),freshnessBadge(largest));
+  info.append(evidenceLink(largest),freshnessBadge(largest),corroborationBadge(largest));
+  const coverage = s => {
+    if (!s.alsoReported?.length) return;
+    const group=element('details','');
+    const count=s.alsoReported.length;
+    group.append(element('summary','Also reported by '+count+(count===1?' source':' sources')));
+    if (s.sourceDate) group.append(element('p','Primary report · '+new Date(s.sourceDate).toUTCString()+' · Freshness uses the latest report.'));
+    for (const report of s.alsoReported) {
+      group.append(evidenceLink({...report,title:(reportDomain(report)||report.outlet)+' · '+report.title}),freshnessBadge(report));
+    }
+    return group;
+  };
+  const primary=coverage(largest);
+  if (primary) info.append(primary);
   const details=element('details','');
   details.append(element('summary','Score calculation & sources'));
-  for (const s of ranked) {
-    details.append(evidenceLink(s),freshnessBadge(s),element('p',s.tool+' · '+s.term+' · Direction '+signed(s.direction)+' · Intensity '+s.intensity+' · Credibility '+s.credibility+' · Depth '+s.depth));
+  for (const s of ranked.sort((a,b)=>b.relevance*freshness(b,scoreIndex())-a.relevance*freshness(a,scoreIndex()))) {
+    details.append(evidenceLink(s),freshnessBadge(s),corroborationBadge(s),element('p',s.tool+' · '+s.term+' · Direction '+signed(s.direction)+' · Intensity '+s.intensity+' · Credibility '+s.credibility+' · Depth '+s.depth));
+    const more=s!==largest && coverage(s);
+    if (more) details.append(more);
   }
   info.append(details);
   info.scrollTop=0;
@@ -1866,14 +2304,14 @@ function parseSource(text) {
     let title = get('title') || '';
     if (publisher && title.endsWith(' - ' + publisher)) title = title.slice(0,-publisher.length-3);
     return {text:title, ...signalDate(get('pubDate'),get('published'),get('updated')),
-      data:{title,publisher:publisher || get('author'),link:row.querySelector('link')?.getAttribute('href') || get('link')}};
+      data:{title,publisherUrl:row.querySelector('source')?.getAttribute('url'),snippet:get('description') || get('summary'),publisher:publisher || get('author'),link:row.querySelector('link')?.getAttribute('href') || get('link')}};
   });
 }
 
-async function runTool(tool, item, query='', signal) {
+async function runTool(tool, item, query='', signal, entities=[], readLead) {
   const headlines=[], checks=[];
   const started = performance.now();
-  const events = [], matches = new Set(), seen = new Set();
+  const events = [], matches = new Set();
   const words = tool.words.filter(word => word.enabled);
   let failures = 0;
   for (const url of tool.urls) {
@@ -1884,6 +2322,7 @@ async function runTool(tool, item, query='', signal) {
       const sec=isSec(url), news=isNews(url);
       if (sec && !item.ticker) {
         check.status='No unique SEC ticker for '+item.name;
+        check.error=check.status;
         check.link='https://www.sec.gov/edgar/search/#/q='+encodeURIComponent(item.name);
         failures++;
         continue;
@@ -1892,39 +2331,44 @@ async function runTool(tool, item, query='', signal) {
       const endpoint = API_BASE + '/feeds/'+(sec?'sec':'news')+'?'+params;
       if(news) check.link=newsFeed+'?q='+encodeURIComponent(item.name);
       const response = await fetch(endpoint+(news && typeof query==='string' && query ? '&term='+encodeURIComponent(query) : ''), {credentials:'omit', referrerPolicy:'no-referrer',signal:AbortSignal.any([requestTimeout(20000),...(signal?[signal]:[])])});
-      if (!response.ok) throw Error('Unavailable');
+      if (!response.ok) {
+        check.blocked=[401,403,429,504].includes(response.status);
+        throw Error('HTTP '+response.status);
+      }
       for (const record of parseSource(await response.text())) {
         Object.assign(record,signalDate(record.date,response.headers?.get('last-modified')));
         const data = record.data ?? {};
         if(sec && data.source) check.link=data.source;
         const title = String(data.title || record.text).slice(0,350);
-        const normalized = normalizeText(title);
-        if (news && typeof query==='string' && query && !normalized.includes(normalizeText(query))) continue;
-        if (news && data.publisher && /^https?:\/\//i.test(data.link)) {
-          headlines.push({title,link:data.link,publisher:data.publisher,toolId:tool.id,publicNews:true,date:record.date});
-        }
-        if (!sec && !news && ![item.ticker,item.name].some(name => name && normalizeText(record.text).includes(normalizeText(name)))) continue;
 
+        const snippet=articleExcerpt(title,data.snippet||data.description||data.summary,data.publisher);
+        if (!sec && blockedArticle(data.link || data.url)) continue;
+        if (news) readLead?.({title,snippet,link:data.link || data.url},entities);
+        if (!sec && !anchorScore(item,title,snippet,entities)) continue;
+        if (news && query && !mentions((title+' '+snippet).replace(/\bsk[\s-]*hynix\b/gi,'SK Hynix'),query)) continue;
+        if (news && /^https?:\/\//i.test(data.link)) {
+          headlines.push({title,snippet,link:data.link,publisher:data.publisher,toolId:tool.id,publicNews:true,date:record.date});
+        }
         const hits = sec ? [] : headlineHits(title.replace(/\b(?:revenue|free cash flow|gdp) growth\b/gi,''), words);
         const metrics = matchMetrics(record, tool.metrics);
         const qualitative = mean(hits.map(hit => hit.weight));
         const quantitative = mean(metrics.map(hit => hit.value));
         const direction = blend(qualitative,quantitative);
-        if (direction == null || seen.has(normalized)) continue;
-        seen.add(normalized);
+        if (direction == null && !news) continue;
         const branch = [
           tool.custom ? {name:new URL(url).hostname,type:'Custom Link',url} : {name:tool.name,type:'Source'},
-          {name:String(data.label || data.publisher || metrics[0]?.term || hits[0].term).slice(0,60),type:sec ? 'Metric' : 'Publisher'},
+          ...(news && query ? [{name:query,type:'Search term'}] : []),
+          {name:String(data.label || data.publisher || metrics[0]?.term || hits[0]?.term || 'News').slice(0,60),type:sec ? 'Metric' : 'Publisher'},
           {name:sec ? data.form + ' · ' + data.date : title,type:sec ? 'Filing' : 'Headline'}];
         const inferred = /\b(severe|major|critical|shutdown|emergency)\b/i.test(title) ? .9 : /\b(minor|limited|rumor)\b/i.test(title) ? .2 : .5;
         const intensity = Number.isFinite(record.intensity) ? Math.max(0, Math.min(1, record.intensity)) : inferred;
-        events.push({branch,path:JSON.stringify(branch.slice(0,item.depth ?? 2)),title,link:String(data.link || data.url || url),
-          date:record.date,date_unknown:record.date_unknown,
+        events.push({branch,snippet,publisherUrl:data.publisherUrl,origin:url,path:JSON.stringify(branch.slice(0,item.depth ?? 2)),title,link:String(data.link || data.url || url),
+          date:record.date,date_unknown:record.date_unknown,needsArticle:news,
           tool:tool.name,toolId:tool.id,factors:factors(hits,metrics),term:[...hits,...metrics].map(hit=>hit.term+' ('+(hit.weight ?? hit.value)+')').join(', '),
           direction,intensity,qualitative,quantitative,credibility:tool.credibility});
       }
       check.status=events.length>before ? (events.length-before)+' scored' : 'No weighted matches';
-    } catch { failures++; }
+    } catch (error) { if(error.name==='TimeoutError') check.blocked=true; check.error=error.message || 'Unavailable'; failures++; }
   }
   return {id:tool.id,name:tool.name,checks,headlines,matches:[...matches],unavailable:failures===tool.urls.length,
     seconds:(performance.now()-started)/1000,failures,events};
@@ -1969,12 +2413,12 @@ function renderUrls() {
 function addSource() {
   const field = byId('endpoint');
   if (!field.value.trim()) return true;
-  const address = URL.parse(field.value.trim());
+  const address = sourceUrl(field.value);
   if (!address || !['http:', 'https:'].includes(address.protocol) || address.username || address.password) {
     toolStatus.textContent = 'Enter a valid public HTTP or HTTPS URL.';
     return false;
   }
-  if (!draftUrls.includes(address.href)) draftUrls.push(address.href);
+  if (!draftUrls.some(link=>canonicalLink(link)===canonicalLink(address.href))) draftUrls.push(address.href);
   field.value = '';
   toolStatus.textContent = '';
   renderUrls();
@@ -2207,20 +2651,128 @@ if (newsTool && companies.some(item => item.liveResults?.some(s => !s.toolId && 
     if (!item.liveResults?.some(s => !s.toolId && s.tool === newsTool.name)) return item;
     const liveResults = item.liveResults.flatMap(signal => {
       if (signal.toolId || signal.tool !== newsTool.name) return [signal];
-      const hits = headlineHits(signal.title, newsTool.words);
-      const metrics = matchMetrics({text:signal.title}, newsTool.metrics);
+      const text=signal.title+'. '+(signal.body_text||articleExcerpt(signal.title,signal.snippet));
+      const hits = headlineHits(text, newsTool.words);
+      const metrics = matchMetrics({text}, newsTool.metrics);
       const qualitative = mean(hits.map(h => h.weight));
       const quantitative = mean(metrics.map(m => m.value));
       const direction = blend(qualitative, quantitative);
       const term = [...hits,...metrics].map(h => h.term+' ('+(h.weight ?? h.value)+')').join(', ');
       return direction == null ? [] : [{...signal,toolId:newsTool.id,term,qualitative,quantitative,direction}];
     });
-    const root = buildTree({...item,liveResults},false)[0];
-    const signals = root.signals;
-    const scores = lambdas.map((_,i) => scoreTree(root,signals,i).score);
+    const scores=lambdas.map((_,i)=>buildTree({...item,liveResults},false,i)[0].score);
     return {...item,liveResults,scores,score:scores[0],previousScores:null};
   }));
 }
 renderTools();
 window.addEventListener('hashchange', showPage);
+const reviewUI=setupReview();
 showPage();
+
+function reviewDigest(signals) {
+  const clean=(s,n)=>String(s||'').replace(/[|\s]+/g,' ').trim().slice(0,n);
+  const previous=[];
+  return signals.map((s,i)=>{
+    const title=clean(articleText(s.title||s.term),250);
+    const full=s.content_source==='full_text' && s.body_text;
+    let snippet=clean(articleExcerpt(s.title,full||s.snippet||s.summary,s.branch?.find(b=>b.type==='Publisher')?.name),420);
+    const tokens=new Set(normalizeText(snippet).trim().split(/\s+/).filter(Boolean));
+    const match=previous.findIndex(set=>{
+      if (!tokens.size || Math.min(tokens.size,set.size)<.8*Math.max(tokens.size,set.size)) return false;
+      let common=0;
+      for (const word of tokens) if (set.has(word)) common++;
+      return common>=.8*(set.size+tokens.size-common);
+    });
+    previous.push(tokens);
+    if (match>=0) snippet='See ['+(match+1)+']';
+    else if (snippet===title) snippet='';
+    const age=s.date_unknown || !Number.isFinite(Date.parse(s.date))?'unknown':ageInDays(s).toFixed(2)+'d';
+    return ['['+(i+1)+']',reportDomain(s)||sourceUrl(s.link)?.hostname||'unknown',age,title,snippet||'-',full?'[full_text]':'[headline_only]','rule_signal='+Math.round(50+50*s.direction)].join(' | ');
+  }).join('\n');
+}
+
+function setupReview() {
+  const on=byId('aiOn'), provider=byId('aiProvider'), key=byId('aiKey'), hint=byId('aiHint');
+  const box=byId('aiComparison'), download=byId('aiDigest'), settings=byId('aiSettings');
+  const reviews=new Map();
+  let view, generation=0;
+  const storageKey=()=> 'stock-rater.ai.'+provider.value;
+  function saved() {
+    try { return localStorage.getItem(storageKey()); } catch { return null; }
+  }
+  function consent() { return on.checked && saved() ? generation : null; }
+  function refresh() {
+    generation++;
+    key.value='';
+    key.placeholder=saved()?'Key saved in this browser':'Paste API key';
+    byId('aiClear').disabled=!saved();
+    byId('aiState').textContent=!on.checked?'Off':saved()?'On':'Waiting for key';
+    hint.textContent=consent()===null?'Rule scoring only.':'Ready for the next sweep.';
+    paint();
+  }
+  on.onchange=provider.onchange=refresh;
+  byId('aiSave').onclick=()=>{
+    if (!key.value.trim()) { hint.textContent='Paste a key first.'; return; }
+    try { localStorage.setItem(storageKey(),key.value.trim()); refresh(); }
+    catch { hint.textContent='Browser storage unavailable. Key was not saved.'; }
+  };
+  byId('aiClear').onclick=()=>{
+    try { localStorage.removeItem(storageKey()); on.checked=false; refresh(); }
+    catch { hint.textContent='Could not clear browser storage.'; }
+  };
+  download.onclick=()=>{
+    if (!view?.signals.length) return;
+    const a=document.createElement('a');
+    a.download='digest.txt';
+    a.href=URL.createObjectURL(new Blob([view.digest || reviewDigest(view.signals)],{type:'text/plain;charset=utf-8'}));
+    a.click();
+    setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+  };
+  function display(item,root) {
+    view={id:item.id,stamp:item.lastSweepAt,index:scoreIndex(),score:root.score,signals:root.signals};
+    download.disabled=!view.signals.length;
+    paint();
+  }
+  function paint() {
+    box.hidden=true;
+    box.replaceChildren();
+    if (!view) return;
+    const r=reviews.get(view.id);
+    if (!r || r.stamp!==view.stamp || r.index!==view.index || r.score!==view.score || r.generation!==consent()) return;
+    box.hidden=false;
+    view.digest=r.digest;
+    if (!r.data) { box.textContent=r.status; return; }
+    const {ai_score,delta_note,key_driver,noise_flags}=r.data;
+    const delta=ai_score-r.score;
+    box.append(element('strong','Rule Score: '+r.score+' / 100'),element('strong','AI Score: '+ai_score+' / 100',ratingFor(ai_score)),
+      element('span',(delta>0?'+':'')+delta+' vs rule','freshness'),element('p',delta_note),
+      element('p','Key Driver: '+key_driver),element('b','Noise Flags: '+(noise_flags.length||'None')));
+    for (const i of noise_flags) {
+      const s=r.signals[i-1];
+      box.append(evidenceLink({...s,title:'['+i+'] '+(s.title||s.term)}));
+    }
+  }
+  async function submit(item,token) {
+    if (token===null || token!==consent()) return;
+    const r={generation:token,stamp:item.lastSweepAt,index:scoreIndex(),status:'Reviewing sweep signals...'};
+    reviews.set(item.id,r);
+    try {
+      const root=buildTree(item,false,r.index)[0];
+      if (!root.signals.length || !Number.isInteger(root.score)) return;
+      r.score=root.score;
+      r.signals=root.signals;
+      r.digest=reviewDigest(r.signals);
+      paint();
+      const response=await fetch(API_BASE+'/ai-review',{method:'POST',credentials:'omit',redirect:'error',cache:'no-store',
+        signal:AbortSignal.timeout(55000),headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({provider:provider.value,key:saved(),company:item.name,score:r.score,digest:r.digest})});
+      if (!response.ok) {
+        r.status=({401:'Check your API key.',403:'Provider access denied.',429:'Provider rate or quota limit reached.',413:'Digest too large.'})[response.status] || 'AI review unavailable. Check your provider and key.';
+      } else r.data=await response.json();
+    } catch { r.status='AI review unavailable. Rule score unchanged.'; }
+    paint();
+  }
+  on.checked=false;
+  refresh();
+  return {display,consent,submit};
+}

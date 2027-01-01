@@ -2,12 +2,43 @@ const identifiers = {
   AAPL: '0000320193', ASML: '0000937966', NKE: '0000320187', SHEL: '0001306965'
 };
 const names = { AAPL: '"Apple" (iPhone OR AAPL OR "Apple Inc")', ASML: '"ASML"', NKE: '"Nike"', SHEL: '"Shell" (oil OR LNG OR "Shell plc")' };
-const options = () => ({ signal: AbortSignal.timeout(12000), headers: { 'User-Agent': 'StockRater/1.0 local research viewer' } });
+const cache = new Map(), pending = new Map(), nextRequest = new Map();
+const ttl = 15 * 60_000;
+let cacheSize = 0;
 
-async function download(url) {
-  const response = await fetch(url, options());
-  if (!response.ok) throw new Error('Source returned ' + response.status);
-  return response;
+async function retrieve(url) {
+  const start = Math.max(Date.now(), nextRequest.get(url.hostname) || 0);
+  nextRequest.set(url.hostname,start+500);
+  if (start>Date.now()) await new Promise(resolve=>setTimeout(resolve,start-Date.now()));
+  const response = await fetch(url, {signal:AbortSignal.timeout(5000),
+    headers:{'User-Agent':'StockRater/1.0 local research viewer'}});
+  if (!response.ok) throw Object.assign(new Error('Source returned ' + response.status), {status:response.status});
+  const body = await response.arrayBuffer();
+  const entry = {body,headers:response.headers,expires:Date.now()+ttl};
+  if (body.byteLength && body.byteLength<=32*1024*1024 && !/no-store|private/i.test(response.headers.get('cache-control') || '')) {
+    cache.set(url.href,entry);
+    cacheSize+=body.byteLength;
+    while (cache.size>128 || cacheSize>32*1024*1024) {
+      const [key,old]=cache.entries().next().value;
+      cacheSize-=old.body.byteLength;
+      cache.delete(key);
+    }
+  }
+  return entry;
+}
+
+export async function download(input) {
+  const url=new URL(input);
+  url.searchParams.sort();
+  for (const [key,entry] of cache) if (entry.expires<=Date.now()) {
+    cacheSize-=entry.body.byteLength;
+    cache.delete(key);
+  }
+  if (!cache.has(url.href) && !pending.has(url.href)) {
+    pending.set(url.href,retrieve(url).finally(()=>pending.delete(url.href)));
+  }
+  const entry=cache.get(url.href) || await pending.get(url.href);
+  return new Response(entry.body,{headers:entry.headers});
 }
 
 async function secRecords(ticker) {
@@ -73,17 +104,19 @@ export async function liveFeed(url, response) {
       return response.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(JSON.stringify(records));
     }
     const rss = new URL('https://news.google.com/rss/search');
-    const search = names[ticker] ?? (company ? '"' + company + '"' : '"' + ticker + '" stock');
     const term = url.searchParams.get('term') || '';
     if (term && !/^[\p{L}\p{N} -]{2,55}$/u.test(term)) return response.writeHead(400).end();
-    rss.search = new URLSearchParams({q: search + (term ? ' "' + term + '"' : '') + ' when:60d', hl:'en-US', gl:'US', ceid:'US:en'});
+    const search = term ? '"' + (company || ticker) + '" "' + term + '"'
+      : names[ticker] ?? (company ? '"' + company + '"' : '"' + ticker + '" stock');
+    rss.search = new URLSearchParams({q: search + ' when:60d', hl:'en-US', gl:'US', ceid:'US:en'});
     const feed = await download(rss);
     const xml = await feed.text();
-    if (!/<(?:item|entry)\b/i.test(xml)) throw new Error('No headlines');
+    if (!/<(?:rss|feed)\b/i.test(xml)) throw new Error('Invalid news feed');
     const modified = feed.headers.get('last-modified');
     if (modified) response.setHeader('Last-Modified', modified);
     return response.writeHead(200, { 'Content-Type':'application/xml', 'Cache-Control':'no-store' }).end(xml);
-  } catch {
-    return response.writeHead(503).end('Feed unavailable');
+  } catch (error) {
+    const status = error.name==='TimeoutError' ? 504 : [401,403,429].includes(error.status) ? error.status : 503;
+    return response.writeHead(status).end('Feed unavailable');
   }
 }

@@ -171,6 +171,20 @@ progress { width: 100%; height: 10px; accent-color: var(--mint); }
 .tree-panel .panel-heading { padding-block: 18px; flex-wrap: wrap; }
 .tree-panel h3 { font-size: 18px; margin-bottom: 5px; }
 .rating { text-align: right; }
+#aiSettings, #aiComparison { padding: 14px 20px; font-size: 13px; line-height: 1.6; }
+#aiSettings { margin: 12px 0; background:#132522; border:1px solid #34685a; }
+#aiSettings summary { cursor:pointer; color:#86e9c4; font-size:15px; font-weight:650; }
+#aiState { float:right; padding:1px 10px; background:#233e36; border-radius:12px; color:#ceeae0; }
+#aiSettings .aiControls label { display:inline-flex; align-items:center; gap:8px; }
+#aiSettings #aiOn { width:16px; height:16px; min-height:0; margin:0; padding:0; accent-color:#80e4bd; }
+#aiSettings p, #aiComparison p { color: var(--muted); margin: 6px 0; }
+.aiControls { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin: 12px 0; }
+.aiControls label { margin:0; }
+.aiControls select { width:auto; }
+#aiKey { flex:1 1 170px; min-width:0; }
+#aiComparison { border-bottom:1px solid #30383b; overflow-wrap:anywhere; }
+#aiComparison strong { font-size:16px; margin-right:18px; }
+#aiComparison a { display:block; }
 #score { color: var(--muted); font-size: 13px; }
 #score strong { font-size: 23px; color: white; }
 .canvas {
