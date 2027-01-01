@@ -249,6 +249,21 @@
         <div class="rating"><small>Stock Rater Score</small><div id="score"></div><select id="treePeriod" aria-label="Tree timeframe"></select></div>
       </div>
       <div id="aiComparison" aria-live="polite" hidden></div>
+      <details id="analysisPanel">
+        <summary id="analysisSummary">Evidence quality &amp; score history</summary>
+        <div id="qualityStats"></div>
+        <small>Confidence estimates evidence quality, not the probability of a price move. It combines source diversity, event count, credibility, article coverage and freshness. Conflicting reports lower it.</small>
+        <div id="conflicts"></div>
+        <h3>Event history</h3>
+        <div id="eventHistory"></div>
+        <h3>Historical backtest</h3>
+        <div class="entry">
+          <select id="horizon" aria-label="Trading sessions after baseline"><option value="1">1 trading session</option><option value="5" selected>5 trading sessions</option><option value="20">20 trading sessions</option></select>
+          <button type="button" id="backtest">Run backtest</button>
+        </div>
+        <small>Uses saved scores and adjusted closes from Yahoo Finance. The first trading session opening after a sweep sets the baseline. One observation per baseline. Neutral scores and flat returns are excluded from direction accuracy.</small>
+        <div id="backtestOutput" role="status"></div>
+      </details>
 
       <div class="canvas">
         <p id="emptyTree" hidden>No scored matches. Check the sources below or run a sweep.</p><div id="tree"></div>

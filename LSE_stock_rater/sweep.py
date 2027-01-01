@@ -815,6 +815,7 @@ def schedule(pool, frontier, guard, seen, hop, skipped_seeds, counts):
     # One outstanding task per host. Fill idle slots from other hosts while
     # the main thread parses, deduplicates and emits completed responses.
     queue = list(frontier.items())
+    limit = counts.get('limit',4)
     active = {}
     attempts = 0
     while queue or active:
@@ -827,8 +828,8 @@ def schedule(pool, frontier, guard, seen, hop, skipped_seeds, counts):
                     reason = 'Host blocked' if host_key(url) in guard.blocked else 'Domain limit reached'
                     skipped_seeds.update(dict.fromkeys(job['owners'],reason))
                 continue
-            if hop > 1 and (attempts >= 8 or counts['success']+len(active) >= 4):
-                if attempts < 8:
+            if hop > 1 and (attempts >= 2*limit or counts['success']+len(active) >= limit):
+                if attempts < 2*limit:
                     pending.append((key,job))
                 continue
             if len(active) == WORKERS or host_key(url) in busy:
@@ -930,11 +931,19 @@ def crawl_levels(payload,pool,guard):
     seen, canonical_pages = set(), set()
     done = failures = skipped = hits = 0
     total = len(frontier) + 4 * (depth - 1)
+    spare = pruned = 0
+    priorities = [(tokens(w),min(1,abs(v))) for w,v in (payload.get('priorities') or {}).items()
+                  if isinstance(v,(int,float)) and v and w.strip()]
+    def strength(text):
+        normalized = tokens(text)
+        return min(3,sum(weight for term,weight in priorities if term in normalized))
     for hop in range(1, depth + 1):
         if not frontier:
             break
         candidates = []
-        counts = {'success':0}
+        # Reallocate unused slots to branches with fresh, weighted evidence.
+        promising = any(job.get('strength',0)>=.5 for job in frontier.values())
+        counts = {'success':0,'limit':4+min(spare,4) if promising else 4}
         emit({'type':'progress','done':done,'total':total,'stage':f'Checking level {hop}/{depth}…'})
         for key,job,future in schedule(pool,frontier,guard,seen,hop,skipped_seeds,counts):
             url = job['url']
@@ -987,9 +996,12 @@ def crawl_levels(payload,pool,guard):
                 done += 1
                 counts['success'] += 1
                 if hop < depth:
+                    evidence = strength(' '.join((p.get('title','')+' '+p.get('text','')[:2500]) for p in pages))
+                    if pages and all(p.get('age_in_days',0)>30 for p in pages):
+                        evidence *= .4
                     for link in links:
                         if not skip_reason(link) and guard.allowed(link):
-                            candidates.append((link,job['anchors'].get(link,''),final,job['owners']))
+                            candidates.append((link,job['anchors'].get(link,''),final,job['owners'],evidence,job.get('weak',0)))
             except SkipPage:
                 skipped += 1
                 if hop == 1:
@@ -1001,16 +1013,25 @@ def crawl_levels(payload,pool,guard):
                           'seconds':round(time.perf_counter()-started,3),'message':clip(url)+' · '+short_error(exc)})
 
         # Rank after the full level so even the last seed can confirm an entity.
+        if hop>1:
+            spare += 4-counts['success']
         following = {}
-        for link,label,parent,owners in candidates:
+        for link,label,parent,owners,evidence,weak in candidates:
             key = link_key(link)
             if key in seen or not guard.allowed(link):
                 continue
             score = link_score(link,label,targets,entities,symbols)
             if not score:
                 continue
-            entry = following.setdefault(key, dict(url=link, parent=parent, owners={}, score=score))
-            entry['score'] = max(score,entry['score'])
+            signal = evidence + strength(label+' '+unquote(urlparse(link).path))
+            streak = weak+1 if score<4 and not signal else 0
+            if streak>=2:
+                pruned += 1
+                continue
+            entry = following.setdefault(key, dict(url=link, parent=parent, owners={}, score=0, strength=0, weak=streak))
+            entry['strength'] = max(signal,entry['strength'])
+            entry['weak'] = min(streak,entry['weak'])
+            entry['score'] = max(score+signal*2,entry['score'])
             entry['owners'].update(owners)
         def priority(pair):
             entry = pair[1]
@@ -1019,7 +1040,7 @@ def crawl_levels(payload,pool,guard):
 
     stage = f'Read {done} pages · {failures} failed'
     emit({'type':'progress','done':done,'total':max(done,1),'stage':stage})
-    emit({'type':'done','pages':done,'cacheHits':hits,'visited':list(visited),'failures':failures,
+    emit({'type':'done','pages':done,'cacheHits':hits,'visited':list(visited),'failures':failures,'pruned':pruned,
           'limits':{'blocked':list(guard.blocked),'counts':guard.counts},
           'skipped':skipped,'skippedSeeds':skipped_seeds,'stage':stage})
 

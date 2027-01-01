@@ -124,6 +124,21 @@ createServer(async (request, response) => {
   }
   if (url.pathname === '/feeds/sec' || url.pathname === '/feeds/news') return liveFeed(url, response);
   if (url.pathname === '/crawl') return crawlPages(request, response);
+  if (url.pathname === '/history') {
+    const symbol=url.searchParams.get('ticker') || '';
+    if (!/^[A-Z0-9][A-Z0-9.-]{0,19}$/.test(symbol)) return response.writeHead(400).end();
+    try {
+      const feed=await download('https://query1.finance.yahoo.com/v8/finance/chart/'+symbol+'?range=2y&interval=1d&includeAdjustedClose=true');
+      const data=(await feed.json()).chart.result[0];
+      if (data.meta.symbol!==symbol) throw Error('Unexpected listing');
+      const adjusted=data.indicators.adjclose[0].adjclose;
+      const today=Date.now();
+      // A daily bar is stamped at the open. Leave a full day for it to settle.
+      const prices=data.timestamp.map((t,i)=>({at:t*1000,close:adjusted[i]}))
+        .filter(p=>p.at+86400000<today && Number.isFinite(p.close) && p.close>0);
+      return response.writeHead(200,{'Content-Type':'application/json'}).end(JSON.stringify(prices));
+    } catch { return response.writeHead(503).end(); }
+  }
   if (url.pathname === '/quote') {
     const symbol = url.searchParams.get('ticker') ?? '';
     if (!/^[A-Z0-9][A-Z0-9.-]{0,19}$/.test(symbol)) {

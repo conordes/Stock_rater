@@ -8,9 +8,10 @@ let cacheSize = 0;
 
 async function retrieve(url) {
   const start = Math.max(Date.now(), nextRequest.get(url.hostname) || 0);
-  nextRequest.set(url.hostname,start+500);
+  const gdelt=url.hostname==='api.gdeltproject.org';
+  nextRequest.set(url.hostname,start+(gdelt?5100:500));
   if (start>Date.now()) await new Promise(resolve=>setTimeout(resolve,start-Date.now()));
-  const response = await fetch(url, {signal:AbortSignal.timeout(5000),
+  const response = await fetch(url, {signal:AbortSignal.timeout(gdelt?12000:5000),
     headers:{'User-Agent':'StockRater/1.0 local research viewer'}});
   if (!response.ok) throw Object.assign(new Error('Source returned ' + response.status), {status:response.status});
   const body = await response.arrayBuffer();
@@ -108,7 +109,25 @@ export async function liveFeed(url, response) {
     if (term && !/^[\p{L}\p{N} -]{2,55}$/u.test(term)) return response.writeHead(400).end();
     const search = term ? '"' + (company || ticker) + '" "' + term + '"'
       : names[ticker] ?? (company ? '"' + company + '"' : '"' + ticker + '" stock');
-    rss.search = new URLSearchParams({q: search + ' when:60d', hl:'en-US', gl:'US', ceid:'US:en'});
+    const provider=url.searchParams.get('provider') || 'google';
+    const anchored='"'+(company || ticker)+'"'+(term?' "'+term+'"':'');
+    if (provider==='gdelt') {
+      const endpoint=new URL('https://api.gdeltproject.org/api/v2/doc/doc');
+      endpoint.search=new URLSearchParams({query:anchored+' sourcelang:english',mode:'artlist',format:'json',timespan:'3d',maxrecords:'25'});
+      const data=await (await download(endpoint)).json();
+      if (!Array.isArray(data.articles)) throw Error('Invalid GDELT response');
+      const articles=data.articles.filter(a=>a.url && a.title).map(a=>({
+        title:a.title,link:a.url,publisher:a.domain,date:a.seendate
+      }));
+      return response.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'}).end(JSON.stringify(articles));
+    }
+    if (provider==='bing') {
+      rss.hostname='www.bing.com';
+      rss.pathname='/news/search';
+      rss.search=new URLSearchParams({q:anchored,format:'rss'});
+    } else if (provider==='google') {
+      rss.search = new URLSearchParams({q: search + ' when:60d', hl:'en-US', gl:'US', ceid:'US:en'});
+    } else return response.writeHead(400).end();
     const feed = await download(rss);
     const xml = await feed.text();
     if (!/<(?:rss|feed)\b/i.test(xml)) throw new Error('Invalid news feed');

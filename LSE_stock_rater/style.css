@@ -436,3 +436,14 @@ main nav svg { width:19px; height:19px; fill:none; stroke:currentColor; stroke-w
   .entry-actions a { padding:0 16px; }
 }
 @media(max-width:640px) { .steps { grid-template-columns:1fr; } }
+#analysisPanel { padding:12px 20px; border-bottom:1px solid var(--line); font-size:13px; line-height:1.6; }
+#analysisSummary { color:var(--mint); cursor:pointer; font-weight:600; }
+#analysisPanel h3 { margin:16px 0 6px; font-size:14px; }
+#analysisPanel small { display:block; color:var(--muted); margin:8px 0; }
+#analysisPanel .entry { max-width:390px; }
+#qualityStats { display:grid; grid-template-columns:repeat(auto-fit,minmax(130px,1fr)); gap:8px; margin:12px 0; }
+#qualityStats div { background:#101416; border:1px solid var(--line); border-radius:8px; padding:10px; color:var(--muted); }
+#qualityStats strong { display:block; color:#eef4f1; font-size:17px; }
+#eventHistory, #conflicts, #backtestOutput { max-height:215px; overflow:auto; overflow-wrap:anywhere; }
+#analysisPanel a { color:var(--mint); }
+#analysisPanel p { margin:5px 0; }

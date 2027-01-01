@@ -623,7 +623,8 @@ function searchQueue(item) {
     candidates.set(key,entry);
   }
   function read(article,entities=[]) {
-    const key=canonicalLink(article.link || article.url) || article.title;
+    const address=canonicalLink(article.link || article.url) || article.title;
+    const key=article.body_text && address ? address+'#body' : address;
     if (!key || seen.has(key)) return;
     seen.add(key);
     const direct=directMatch(item,[article.title,article.snippet,article.summary,article.text].join(' '));
@@ -844,6 +845,7 @@ function intersects(a,b) {
   return false;
 }
 function sameStory(a,b) {
+  if (a.copy && a.copy===b.copy && ((a.wire && a.wire===b.wire) || intersects(a.tokens,b.tokens))) return true;
   if (a.action && b.action && a.action!==b.action) return false;
   if (a.products.size && b.products.size && !intersects(a.products,b.products)) return false;
   const partner=intersects(a.partners,b.partners);
@@ -873,22 +875,58 @@ function reportTier(report,domain) {
   if (report.tier) return report.tier;
   return report.publisherUrl || report.branch?.some(b=>b.type==='Publisher' || b.type==='Headline') ? 'news' : 'web';
 }
+function attribution(s) {
+  const credit=[s.title,s.snippet,s.body_text?.slice(0,300)].filter(Boolean).join(' | ');
+  const wire=credit.match(/(?:\(|\bvia |\bby |[-–—|]\s*|^)(Reuters|Associated Press|AP|Bloomberg|AFP|PR Newswire|GlobeNewswire)(?=\)|\s*[-–—|:]|\s*$)/i)?.[1];
+  const domain=reportDomain(s);
+  const origin=wire?.toLowerCase().replace('associated press','ap').replace(/\s/g,'') ||
+    (/^(reuters|apnews|bloomberg|afp|prnewswire|globenewswire)\./.test(domain)?domain.split('.')[0].replace('apnews','ap'):'');
+  const lead=normalizeText(s.body_text||s.snippet||'').trim().split(' ').slice(0,32);
+  const headline=normalizeText(s.title||'').trim();
+  return {origin,copy:lead.length>=14?lead.join(' '):headline.split(' ').length>=9?'title:'+headline:''};
+}
+function relationship(item,event,filing) {
+  if (filing) return {label:'Company filing',weight:1};
+  const text=[event.title,event.snippet,event.body_text?.slice(0,1500)].filter(Boolean).join('. ');
+  const linked=text.split(/[.!?;\n]/).find(line=>directMatch(item,line) &&
+    /\b(?:suppl(?:y|ies|ier|iers|ied)|partners?|partnership|customers?|clients?|orders?|contracts?)\b/i.test(line));
+  if (linked) {
+    const major=/\b(?:key|major|primary|exclusive|sole|largest|strategic|critical)\b/i.test(linked);
+    return {label:major?'Key relationship mentioned':'Business relationship mentioned',weight:major?1:.85};
+  }
+  if (directMatch(item,event.title)) return {label:'Direct company headline',weight:1};
+  if (directMatch(item,text)) return {label:'Company mentioned in text',weight:.65};
+  return {label:'Indirect exposure',weight:.4};
+}
+function conflicting(a,b) {
+  return Number.isFinite(b.direction) && a.direction*b.direction<0 &&
+    Math.min(Math.abs(a.direction),Math.abs(b.direction))>=.15;
+}
 function corroboration(signal) {
   const domains=new Map(), urls=new Set();
+  const origins=new Set(),copies=new Set(),independent=new Set();
+  let syndicated=0,conflicts=0;
   for (const source of [signal,...(signal.alsoReported || [])]) {
     const url=canonicalLink(source.link);
     const domain=reportDomain(source);
     if (!url || !domain || urls.has(url) || domains.has(domain)) continue;
     urls.add(url);
+    const {origin,copy}=source.attribution || attribution(source);
+    const repeat=(origin && origins.has(origin)) || (copy && copies.has(copy));
+    if (origin) origins.add(origin);
+    if (copy) copies.add(copy);
+    if (repeat) { syndicated++; continue; }
+    if (conflicting(signal,source)) { conflicts++; continue; }
     domains.set(domain,reportTier(source,domain));
+    independent.add(origin || domain);
   }
   const count=domains.size;
   const bonus=new Set(domains.values()).size>=2 ? .15 : 0;
   const base=Math.min(1.6,1+.25*Math.log2(Math.max(1,count)));
-  return {count,bonus,multiplier:Math.min(1.75,base+bonus)};
+  return {count,bonus,syndicated,conflicts,domains:[...domains.keys()],independent:[...independent],multiplier:Math.min(1.75,base+bonus)};
 }
 function effectiveCredibility(signal) {
-  return signal.credibility*(signal.corroboration || corroboration(signal)).multiplier;
+  return signal.credibility*(signal.relationship?.weight??1)*(signal.corroboration || corroboration(signal)).multiplier;
 }
 function corroborationBadge(signal) {
   const {count,bonus,multiplier}=signal.corroboration || corroboration(signal);
@@ -899,10 +937,12 @@ function corroborationBadge(signal) {
 }
 function mergeCoverage(winner,other) {
   const reports=winner.alsoReported || (winner.alsoReported=[]);
-  for (const report of [{title:other.title,link:other.link,outlet:outlet(other),publisherUrl:other.publisherUrl,tier:reportTier(other,reportDomain(other)),date:other.sourceDate || other.date},...(other.alsoReported||[])]) {
+  for (const report of [{title:other.title,link:other.link,direction:other.direction,attribution:attribution(other),outlet:outlet(other),publisherUrl:other.publisherUrl,tier:reportTier(other,reportDomain(other)),date:other.sourceDate || other.date},...(other.alsoReported||[])]) {
     if (!canonicalLink(report.link) || canonicalLink(report.link)===canonicalLink(winner.link)) continue;
     const published=Date.parse(report.date);
-    if (Number.isFinite(published) && (!Number.isFinite(Date.parse(winner.date)) || published>Date.parse(winner.date))) {
+    const original=attribution(winner);
+    const syndicated=report.attribution && ((original.origin && original.origin===report.attribution.origin) || (original.copy && original.copy===report.attribution.copy));
+    if (!syndicated && !conflicting(winner,report) && Number.isFinite(published) && (!Number.isFinite(Date.parse(winner.date)) || published>Date.parse(winner.date))) {
       winner.sourceDate ??= winner.date || '';
       winner.date=report.date;
       winner.date_unknown=false;
@@ -929,7 +969,9 @@ function uniqueSignals(item,events,entities=[]) {
     if (!relevance) continue;
     const copy={...event,relevance};
     if (event.alsoReported) copy.alsoReported=[...event.alsoReported];
-    candidates.push({event:copy,url,filing,profile:eventProfile(item,event,entities)});
+    const profile=eventProfile(item,event,entities);
+    const credit=attribution(event);
+    candidates.push({event:copy,url,filing,profile:{...profile,wire:credit.origin,copy:credit.copy}});
   }
   candidates.sort((a,b)=> b.event.credibility-a.event.credibility ||
     ageInDays(a.event)-ageInDays(b.event) || b.event.relevance-a.event.relevance);
@@ -961,6 +1003,7 @@ function uniqueSignals(item,events,entities=[]) {
   }
   const company=companyTerm(item.name);
   return kept.map(({event,filing})=>{
+    event.relationship=relationship(item,event,filing);
     if (!filing) {
       const kind=textMatch(event.title,company) || textMatch(event.snippet,company) || textMatch(event.body_text,company);
       if (kind) event.companyMatch=company+' ['+kind+']';
@@ -968,6 +1011,141 @@ function uniqueSignals(item,events,entities=[]) {
     return event;
   });
 }
+function evidenceQuality(signals,index=scoreIndex()) {
+  const domains=new Set();
+  let conflicts=0,reprints=0,full=0,fresh=0,cred=0;
+  for (const s of signals) {
+    const support=s.corroboration||corroboration(s);
+    (support.independent||support.domains||[]).forEach(d=>domains.add(d));
+    conflicts+=Number(support.conflicts>0);
+    reprints+=support.syndicated;
+    full+=Number(s.content_source==='full_text'||filingSignal(s));
+    fresh+=freshness(s,index);
+    cred+=Math.min(1,s.credibility/1.5);
+  }
+  const n=signals.length||1;
+  const quality=.25*Math.min(1,domains.size/5)+.2*Math.min(1,signals.length/8)+
+    .2*cred/n+.15*full/n+.2*fresh/n;
+  return {confidence:signals.length?Math.round(100*quality*(1-.5*conflicts/n)):null,
+    domains:domains.size,events:signals.length,conflicts,reprints,full:Math.round(100*full/n),fresh:Math.round(100*fresh/n)};
+}
+
+function rememberSweep(item,prior) {
+  const symbol=item.quoteSymbol||item.ticker;
+  const history=[...(prior.scoreHistory||[])];
+  if (symbol && item.scores.some(Number.isFinite)) {
+    history.push({at:item.lastSweepAt,symbol,scores:item.scores});
+  }
+  item.scoreHistory=history.slice(-730);
+  const memory=(prior.eventHistory||[]).map(e=>({...e}));
+  const entities=confirmedEntities(item,item.liveResults);
+  for (const event of item.liveResults) {
+    if (event.carried) continue;
+    const profile=eventProfile(item,event,entities);
+    const entry=memory.find(e=>(event.link && e.link===event.link) || sameStory(profile,eventProfile(item,e,entities)));
+    const date=event.sourceDate||event.date;
+    if (entry && (entry.last===item.lastSweepAt || Date.parse(date)<Date.parse(entry.date))) continue;
+    const title=event.title||event.term;
+    const resolved=/\b(?:lifted|resolved|settled|restored|resumed|reopened|withdrawn|dismissed)\b/i.test(title)
+      && !/\b(?:not|never|may|could|if|unlikely)\b/i.test(title);
+    const change=entry ? event.direction-entry.direction : 0;
+    const state=resolved?'Resolution reported':!entry?'First seen':change>=.15?'Improved':
+      change<=-.15?'Worsened':'Unchanged';
+    const next={title:title.slice(0,240),link:event.link,date,direction:event.direction,state,
+      last:item.lastSweepAt,first:entry?.first||item.lastSweepAt,seen:(entry?.seen||0)+1};
+    if (entry) {
+      const changes=entry.changes||[];
+      if (state!=='Unchanged' && (state!==entry.state || Math.abs(change)>=.15))
+        changes.push({at:item.lastSweepAt,state});
+      Object.assign(entry,next,{changes:changes.slice(-5)});
+    }
+    else memory.push(next);
+  }
+  item.eventHistory=memory.sort((a,b)=>b.last-a.last).slice(0,100);
+}
+
+function historicalOutcomes(history,prices,index,horizon) {
+  const baselines=new Map();
+  for (const row of history) {
+    const score=row.scores[index];
+    if (!Number.isFinite(score) || !prices.length || row.at<prices[0].at-7*86400000) continue;
+    const i=prices.findIndex(p=>p.at>row.at);
+    if (i<0 || i+horizon>=prices.length || prices[i].at-row.at>7*86400000) continue;
+    const start=prices[i],end=prices[i+horizon];
+    const move=100*(end.close/start.close-1);
+    const hit=score===50 || move===0?null:(score>50)===(move>0);
+    baselines.set(i,{at:row.at,start:start.at,end:end.at,score,move,hit});
+  }
+  return [...baselines.values()];
+}
+
+function renderAnalysis(item,signals) {
+  const panel=byId('analysisPanel'), index=scoreIndex();
+  panel.hidden=false;
+  const q=evidenceQuality(signals,index);
+  byId('analysisSummary').textContent=(q.confidence==null?'No active signals':'Confidence '+q.confidence+'% · '+q.events+' events · '+q.domains+' independent sources (est.) · '+q.conflicts+' conflicts')+' · History & backtest';
+  const stats=[['Article / filing coverage',q.full+'%'],['Average freshness',q.fresh+'%'],
+    ['Likely reprints',q.reprints],['Weak links pruned',item.sourceChecks?.pruned??'—']];
+  byId('qualityStats').replaceChildren(...stats.map(([label,value])=>{
+    const tile=element('div',label);
+    tile.append(element('strong',value));
+    return tile;
+  }));
+  const conflicts=byId('conflicts');
+  conflicts.replaceChildren();
+  for (const s of signals) {
+    if (!s.corroboration?.conflicts) continue;
+    const row=element('p','Possible conflict · ');
+    row.append(evidenceLink(s));
+    for (const r of s.alsoReported.filter(r=>conflicting(s,r))) row.append(' vs ',evidenceLink(r));
+    conflicts.append(row);
+  }
+  const memory=item.eventHistory||[];
+  const log=byId('eventHistory');
+  log.replaceChildren(...memory.map(e=>{
+    const row=element('p',new Date(e.last).toLocaleDateString()+' · '+e.state+' · '+e.seen+' sweeps · ');
+    row.append(evidenceLink(e));
+    if (e.changes?.length) row.append(element('small',' / '+e.changes.map(c=>new Date(c.at).toLocaleDateString()+' '+c.state).join(' > ')));
+    return row;
+  }));
+  if (!memory.length) log.textContent='Run a fresh sweep to start tracking events.';
+  const output=byId('backtestOutput'),button=byId('backtest'),horizon=byId('horizon');
+  const symbol=item.quoteSymbol||item.ticker;
+  const history=(item.scoreHistory||[]).filter(h=>h.symbol===symbol && Number.isFinite(h.scores[index]));
+  const reset=()=>{
+    button.disabled=!history.length;
+    output.textContent=history.length?history.length+' saved scores for '+symbol+' · '+period.options[period.selectedIndex].text:
+      'No saved scores for this listing and timeframe yet. Run a fresh sweep to start.';
+  };
+  reset();
+  horizon.onchange=reset;
+  button.onclick=async function runHistory() {
+    button.disabled=true;
+    horizon.disabled=true;
+    output.textContent='Loading adjusted closes…';
+    try {
+      const response=await fetch(API_BASE+'/history?ticker='+encodeURIComponent(symbol),{signal:requestTimeout(10000)});
+      if (!response.ok) throw Error();
+      const prices=await response.json();
+      if (button.onclick!==runHistory) return;
+      if (!prices.length) throw Error();
+      const outcomes=historicalOutcomes(history,prices,index,Number(horizon.value));
+      const directional=outcomes.filter(r=>r.hit!==null);
+      const hits=directional.filter(r=>r.hit).length;
+      output.textContent=!outcomes.length?'No completed windows yet. Only settled prices from the last two years are used.':
+        'Completed windows '+outcomes.length+' · Direction accuracy '+(directional.length?
+        Math.round(100*hits/directional.length)+'% ('+hits+'/'+directional.length+')':'—');
+      const day=t=>new Date(t).toLocaleDateString();
+      for (const r of outcomes.reverse()) output.append(element('p','Score '+r.score+' · '+day(r.start)+' → '+day(r.end)+' · '+r.move.toFixed(2)+'%'));
+    } catch {
+      if (button.onclick===runHistory) output.textContent='Price history unavailable. Try again later.';
+    } finally {
+      if (button.onclick===runHistory) button.disabled=horizon.disabled=false;
+    }
+  };
+  horizon.disabled=false;
+}
+
 function rankedSignals(item,index=scoreIndex()) {
   const all=item.liveResults || [];
   const eligible=item.scoreVersion===5 ? all : uniqueSignals(item,all,confirmedEntities(item,all));
@@ -1171,6 +1349,8 @@ function renderSources(item,signals) {
   const list=byId('sources');
   list.replaceChildren();
   const feeds=[...tools.filter(t=>equipped(item).includes(t.id)),{id:'company-links',name:'Custom links',urls:item.links}];
+  const backup=item.sourceChecks?.results?.find(r=>r.id==='google-backup');
+  if (backup) feeds.push({id:backup.id,name:backup.name,urls:[newsFeed]});
   for (const feed of feeds) for (const url of feed.urls) {
     const result=item.sourceChecks?.results?.find(r=>r.id===feed.id);
     const check=result?.checks?.find(c=>c.url===url);
@@ -1178,10 +1358,16 @@ function renderSources(item,signals) {
     const label=feed.name+' · '+new URL(url).hostname;
     const source=evidenceLink({title:label,link:check?.link||url});
     source.title=url;
-    row.append(source,element('span',check?.status || 'Run Sweep to check'));
+    const active=signals.filter(s=>s.toolId===feed.id && s.origin===url);
+    const carried=active.filter(s=>s.carried).length;
+    const summary=check?.articles!=null
+      ? [check.articles+' relevant links',check.searches?check.searches+' follow-ups':'',
+        active.length+' scored',carried?carried+' retained':'',check.followupError||check.error||check.skipped||''].filter(Boolean).join(' · ')
+      : check?.status || 'Run Sweep to check';
+    row.append(source,element('span',summary));
     list.append(row);
   }
-  byId('sourceSummary').textContent='Sweep sources ('+list.childElementCount+') · '+feeds.filter(t=>t.urls.length && !t.id.startsWith('company-links')).length+' sweepers · '+item.links.length+(item.links.length===1?' custom link':' custom links');
+  byId('sourceSummary').textContent='Sweep sources ('+list.childElementCount+') · '+equipped(item).length+' sweepers · '+item.links.length+(item.links.length===1?' custom link':' custom links')+(backup?' · Google backup used':'');
 }
 
 function factorsFor(signal) {
@@ -1255,6 +1441,7 @@ function renderDetail(item,view=null) {
   const depthValue = item.depth ?? 2;
   const {signals,excluded}=nodes[0];
   reviewUI.display(item,nodes[0]);
+  renderAnalysis(item,signals);
   byId('scoreMode').textContent = item.liveResults?.length ?
     (item.cached ? 'Cached evidence · ' : 'Last sweep · ') + signals.length + ' scored signals · ' + new Set(signals.map(e=>e.link)).size + ' source links' :
     'Run Sweep to find scored matches';
@@ -1385,6 +1572,7 @@ function startLiveTree(item,signal) {
     byId('scoreMode').textContent='Live sweep · '+root.signals.length+' active signals · Provisional score';
     byId('score').replaceChildren(element('strong',root.score??'—',ratingFor(root.score)),element('span',' / 100'));
     byId('aiComparison').hidden=true;
+    byId('analysisPanel').hidden=true;
     byId('emptyTree').textContent='Waiting for the first scored signal…';
     byId('emptyTree').hidden=!empty;
     tree.hidden=empty;
@@ -1472,6 +1660,7 @@ async function sweep(item) {
       scores, score: scores[0], lastSweepAt: Date.now(), evidenceAt: cached ? item.evidenceAt : Date.now(),
       previousSweepAt: item.lastSweepAt ?? null, previousScores: previous ?? null, cached
     };
+    if (!cached && liveResults.length) rememberSweep(updated,item);
     message = persist(companies.map(entry => entry === item ? updated : entry))
       ? 'Complete · '+sourceChecks.pages+' pages read · '+sourceChecks.searches+' follow-up searches · ' + (result.quoted ? 'Market quote' : 'Quote unavailable') +
         (cached ? ' · Retained prior evidence' : ' · ' + rankedSignals(scoredItem).visible.length + ' active signals') +
@@ -1837,7 +2026,7 @@ let tools = [];
 try {
   const stored = localStorage.getItem(toolKey);
   tools = stored ? JSON.parse(stored) : [
-    { id: 'gdelt', name: 'GDELT Global Events', url: 'https://api.gdeltproject.org/api/v2/doc/doc?query=trade&mode=artlist&format=json', category: 0, note: 'Global trade news', sites: 1, delay: 5 },
+    { id: 'gdelt', name: 'GDELT Global Events', url: 'https://api.gdeltproject.org/api/v2/doc/doc?mode=artlist&format=json', category: 0, note: 'Company and entity searches across the last three days of GDELT news.', sites: 1, delay: 5 },
     { id: 'imf', name: 'IMF PortWatch Trade', url: 'https://portwatch.imf.org/', category: 0, note: 'Port and shipping activity', sites: 1, delay: 2 }
   ];
   const installLive = !localStorage.getItem(toolKey + '.live-v1');
@@ -1862,15 +2051,25 @@ try {
     words: tool.id === 'news-live' ? headlineDefaults(tool.words ?? presetWords()) : tool.words ?? presetWords(),
     stats: tool.stats ?? { runs: 0, signals: 0, nodes: 0, depths: {} }
   }));
+  const installBing=!localStorage.getItem(toolKey+'.bing-v1');
+  if (installBing && !tools.some(t=>t.id==='bing-live')) {
+    const base=tools.find(t=>t.id==='news-live');
+    tools.push({id:'bing-live',name:'Bing News',urls:['https://www.bing.com/news/search?format=rss'],
+      note:'Company and related-entity searches through Bing News RSS.',credibility:.8,
+      words:structuredClone(base?.words??headlineDefaults(presetWords())),metrics:structuredClone(base?.metrics??presetMetrics()),
+      stats:{runs:0,signals:0,nodes:0,depths:{}}});
+  }
   localStorage.setItem(toolKey, JSON.stringify(tools));
   if (installLive && persist(companies.map(company => ({
     ...company, equipped: [...new Set([...(company.equipped ?? []), ...defaultFeeds(company)])]
   })))) localStorage.setItem(toolKey + '.live-v1', '1');
+  if (installBing && persist(companies.map(c=>c.equipped?.includes('news-live') && !c.equipped.includes('bing-live')
+    ? {...c,equipped:[...c.equipped,'bing-live']} : c))) localStorage.setItem(toolKey+'.bing-v1','1');
 } catch {
   toolStatus.textContent = 'Could not load saved sweepers.';
 }
 function defaultFeeds() {
-  return tools.filter(tool => ['sec-live','news-live'].includes(tool.id)).map(tool => tool.id);
+  return tools.filter(tool => ['sec-live','news-live','bing-live'].includes(tool.id)).map(tool => tool.id);
 }
 function equipped(item) {
   return tools.filter(tool => item?.equipped?.includes(tool.id)).map(tool => tool.id);
@@ -1963,7 +2162,16 @@ function storeTools(next) {
 const secFeed = 'https://data.sec.gov/api/xbrl/companyfacts/';
 const newsFeed = 'https://news.google.com/rss/search';
 const isSec=url=>url.replace(/\/$/,'')===secFeed.slice(0,-1);
-const isNews=url=>url.replace(/\/$/,'')===newsFeed;
+function newsProvider(url) {
+  if (url.replace(/\/$/,'')===newsFeed) return 'google';
+  const u=sourceUrl(url);
+  if (!u) return '';
+  if (/^(www\.)?bing\.com$/.test(u.hostname) && u.pathname==='/news/search' && !u.searchParams.has('q')) return 'bing';
+  if (u.hostname==='api.gdeltproject.org' && u.pathname==='/api/v2/doc/doc' &&
+      ['','trade'].includes(u.searchParams.get('query')||'')) return 'gdelt';
+  return '';
+}
+const isNews=url=>Boolean(newsProvider(url));
 const isFeed=url=>isSec(url)||isNews(url);
 
 function articleText(value) {
@@ -2035,13 +2243,14 @@ async function readArticles(item,results,selected,readPages,priorLimits,signal,o
   await batch([...publishers].map(([url,toolId])=>({toolId,urls:[url]})),lookup);
   await batch([...destinations].map(([toolId,url])=>({toolId,urls:[url]})));
   for (const key of pending.keys()) scoreArticle(key);
-  return pages;
+  return {pages,priorLimits};
 
   function scoreArticle(key) {
     const entries=pending.get(key);
     if (!entries) return;
     pending.delete(key);
     const page=readPages.get(key);
+    if (!page) readPages.set(key,null);
     for (const {event,tool} of entries) {
       const body=articleText(page?.body_text);
       event.body_text=body && normalizeText(body)!==normalizeText(event.title)?body:'';
@@ -2079,6 +2288,7 @@ async function readCustomSites(item, tasks, onEvent, selected, signal,onSignals)
       headers: { 'Content-Type': 'application/json' },
       signal, body: JSON.stringify({
         depth:item.depth ?? 2, tasks, company:item.name, ticker:item.ticker,priorLimits:item.priorLimits,publisherLookup:item.publisherLookup,
+        priorities:Object.fromEntries(selected.flatMap(t=>t.words.filter(w=>w.enabled && w.weight).map(w=>[w.term,w.weight]))),
         entities:confirmedEntities(item,item.liveResults || []),
         visited:item.discovery?.visited || []
       })
@@ -2163,13 +2373,13 @@ async function readCustomSites(item, tasks, onEvent, selected, signal,onSignals)
 function sweepBudget(level,selected,links) {
   const extra=Math.max(0, Math.min(100, Math.trunc(level||2))-1);
   const urls=selected.flatMap(t=>t.urls);
-  return {pages:links || urls.some(u=>!isFeed(u)) ? 4*extra : 0, news:extra && (links || urls.length) ? 2*(extra+1) : 0};
+  return {pages:links || urls.some(u=>!isFeed(u)) ? 4*extra : 0, news:extra && urls.some(isNews) ? 2*(extra+1) : 0};
 }
 async function checkSources(item, onProgress, signal,onSignals) {
   signal?.throwIfAborted();
   const requestErrors=[];
   scoreTime=Date.now();
-  let pages=0, visited=item.discovery?.visited || [], priorLimits;
+  let pages=0, pruned=0, visited=item.discovery?.visited || [], priorLimits;
   const readPages=new Map();
   const selected = tools.filter(tool => equipped(item).includes(tool.id));
   if (item.links.length) {
@@ -2188,12 +2398,6 @@ async function checkSources(item, onProgress, signal,onSignals) {
   }
   const budget=sweepBudget(item.depth,selected,item.links.length);
   const queue=searchQueue(item);
-  // Keep the equipped weights when using RSS to supplement ordinary URLs.
-  if (budget.news && !selected.some(t=>t.urls.some(isNews))) {
-    const source=selected[0];
-    selected.push({...source,id:'rss-discovery',name:'RSS discovery',custom:false,urls:[newsFeed],
-      credibility:Math.min(.8,source.credibility)});
-  }
   let specialDone = 0;
   let specialTotal = 0;
   const tasks = [];
@@ -2226,6 +2430,7 @@ async function checkSources(item, onProgress, signal,onSignals) {
     } else if (message.type === 'done') {
       priorLimits=message.limits;
       pages=message.pages;
+      pruned=message.pruned||0;
       const recent=new Set(message.visited||[]);
       visited=[...visited.filter(key=>!recent.has(key)),...recent].slice(-4000);
     } else if (message.type === 'progress') {
@@ -2284,7 +2489,56 @@ async function checkSources(item, onProgress, signal,onSignals) {
     crawlDone = crawlTotal;
     report();
   }
-  const news = selected.find(t=>t.urls.some(isNews));
+  async function hydrate() {
+    const batch=await readArticles(item,results,selected,readPages,priorLimits,signal,onProgress,requestErrors,onSignals);
+    pages+=batch.pages;
+    priorLimits=batch.priorLimits;
+    signal?.throwIfAborted();
+  }
+  const providers=[];
+  for (const tool of selected) {
+    const target=results.find(r=>r.id===tool.id);
+    for (const check of target.checks) {
+      const provider=newsProvider(check.url);
+      if (provider && !providers.some(p=>p.provider===provider)) providers.push({tool,target,check,provider});
+    }
+  }
+  // An explicitly equipped Google feed already runs in parallel. Otherwise
+  // borrow an active news tool's weights only when its coverage falls short.
+  const canBackUp=providers.length>0 && !providers.some(p=>p.provider==='google');
+  let backup;
+  function backupEntry() {
+    if (backup) return backup;
+    const base=providers[0].tool;
+    const tool={...base,id:'google-backup',name:'Google News (backup)',urls:[newsFeed],
+      custom:false,credibility:Math.min(.8,base.credibility)};
+    const check={url:newsFeed,status:'Ready',link:newsFeed+'?q='+encodeURIComponent(item.name)};
+    const target={id:tool.id,name:tool.name,events:[],headlines:[],checks:[check],seconds:0,failures:0,matches:[]};
+    selected.push(tool);
+    results.push(target);
+    backup={tool,target,check};
+    return backup;
+  }
+  function coverage(replies) {
+    const links=new Set(),titles=new Set();
+    for (const reply of replies) for (const article of reply.headlines||[]) {
+      const link=canonicalLink(article.link),title=normalizeText(article.title);
+      if (!link || links.has(link) || titles.has(title)) continue;
+      links.add(link);
+      titles.add(title);
+    }
+    return links.size;
+  }
+  if (canBackUp && item.name && (providers.some(p=>p.check.error) || coverage(providers.map(p=>p.target))<3)) {
+    const {tool,target,check}=backupEntry();
+    onProgress?.({stage:'Checking Google News as a backup…'});
+    const initial=await runTool(tool,item,'',signal,[],queue.read);
+    signal?.throwIfAborted();
+    Object.assign(check,initial.checks[0]);
+    Object.assign(target,initial,{checks:[check]});
+    onSignals?.(target.events);
+  }
+  if (budget.news) await hydrate();
   const headlines = results.flatMap(r=>r.headlines || []);
   const docs=results.flatMap(r=>r.events).concat(headlines);
   const entities=confirmedEntities(item,docs);
@@ -2302,24 +2556,41 @@ async function checkSources(item, onProgress, signal,onSignals) {
   for (const term of item.countries || []) queue.offer(term,.1);
   for (const term of item.tags || []) if (namedTopics.some(t=>t.toLowerCase()===term.toLowerCase())) queue.offer(term,.1);
   const searched = [];
-  if (news && item.name && budget.news && !results.some(r=>r.checks.some(c=>isNews(c.url) && c.blocked))) {
-    const target = results.find(r=>r.id===news.id);
-    while (searched.length<budget.news) {
+  // Share one entity queue and one depth budget across independent search providers.
+  let searches=0;
+  const available=providers.filter(p=>!p.check.blocked && !p.check.error);
+  while (item.name && searches<budget.news && (available.length || (backup && !backup.check.error && !backup.check.followupError))) {
+    signal?.throwIfAborted();
+    const term=queue.next();
+    if (!term) break;
+    const round=available.slice(0,budget.news-searches);
+    if (round.length) onProgress?.({stage:'Searching '+round.map(p=>p.tool.name).join(' + ')+' · "'+item.name+'" "'+term+'" · '+(searches+1)+' of up to '+budget.news});
+    const replies=await Promise.all(round.map(({tool,check})=>
+      runTool({...tool,urls:[check.url]},item,term,signal,entities,queue.read)));
+    signal?.throwIfAborted();
+    const successful=replies.filter(r=>!r.unavailable);
+    if (canBackUp && !backup?.check.error && !backup?.check.followupError &&
+        searches+successful.length<budget.news && (successful.length<round.length || coverage(successful)<2)) {
+      const entry=backupEntry();
+      onProgress?.({stage:'Google News backup · "'+item.name+'" "'+term+'"'});
+      round.push(entry);
+      replies.push(await runTool(entry.tool,item,term,signal,entities,queue.read));
       signal?.throwIfAborted();
-      const term=queue.next();
-      if (!term) break;
-      onProgress?.({stage:'News search '+(searched.length+1)+' of up to '+budget.news+' · "'+item.name+'" "'+term+'"'});
-      const extra=await runTool({...news,urls:[newsFeed]},item,term,signal,entities,queue.read);
-      signal?.throwIfAborted();
+    }
+    for (const [i,extra] of replies.entries()) {
+      const entry=round[i];
+      const {target,check,tool}=entry;
       target.seconds+=extra.seconds;
       target.failures+=extra.failures;
       if (extra.unavailable) {
-        requestErrors.push('News · '+term+' · '+(extra.checks[0]?.error||'Unavailable'));
-        if (extra.checks[0]?.blocked) break;
+        check.followupError=extra.checks[0]?.error||'Unavailable';
+        requestErrors.push(tool.name+' · '+term+' · '+check.followupError);
+        if (entry!==backup) available.splice(available.indexOf(entry),1);
         continue;
       }
-      target.unavailable=false;
-      searched.push(term);
+      check.searches=(check.searches||0)+1;
+      searches++;
+      if (searched.at(-1)!==term) searched.push(term);
       for (const article of extra.headlines) queue.read(article,entities);
       headlines.unshift(...extra.headlines.slice(0,15));
       const incoming=extra.events.map(e=>({...e,followup:term}));
@@ -2327,11 +2598,9 @@ async function checkSources(item, onProgress, signal,onSignals) {
       onSignals?.(incoming);
     }
   }
-  if (news && budget.news) {
-    const target=results.find(r=>r.id===news.id);
-
+  if (budget.news) for (const {tool:news,target,check} of providers) {
     for (const priorEvent of item.liveResults || []) {
-      if (!priorEvent.followup || priorEvent.toolId!==news.id || !usableTerm(priorEvent.followup) || !anchorScore(item,priorEvent.title,priorEvent.snippet,entities)) continue;
+      if (!priorEvent.followup || priorEvent.toolId!==news.id || priorEvent.origin!==check.url || !usableTerm(priorEvent.followup) || !anchorScore(item,priorEvent.title,priorEvent.snippet,entities)) continue;
       const age=ageInDays(priorEvent, Date.now());
       if (!priorEvent.date || age>60) continue;
       const priorText=priorEvent.title+'. '+(priorEvent.body_text||articleExcerpt(priorEvent.title,priorEvent.snippet));
@@ -2341,13 +2610,15 @@ async function checkSources(item, onProgress, signal,onSignals) {
       const direction=blend(qualitative,quantitative);
       if(direction==null) continue;
       const term=[...hits,...metrics].map(h=>h.term+' ('+(h.weight??h.value)+')').join(', ');
-      target.events.push({...priorEvent,factors:factors(hits,metrics),term,age,direction,qualitative,quantitative,credibility:news.credibility});
+      target.events.push({...priorEvent,carried:true,factors:factors(hits,metrics),term,age,direction,qualitative,quantitative,credibility:news.credibility});
     }
   }
-  pages+=await readArticles(item,results,selected,readPages,priorLimits,signal,onProgress,requestErrors,onSignals);
-  signal?.throwIfAborted();
+  await hydrate();
   const retained=uniqueSignals(item,results.flatMap(r=>r.events),entities);
   for (const r of results) {
+    for (const c of r.checks) {
+      c.articles=new Set(r.events.filter(e=>e.origin===c.url && !e.carried).map(e=>canonicalLink(e.link))).size;
+    }
     delete r.headlines;
     r.events=retained.filter(e=>e.toolId===r.id);
     for(const c of r.checks) {
@@ -2364,7 +2635,7 @@ async function checkSources(item, onProgress, signal,onSignals) {
   }
   const discovery = {records:discoveryIndex(item,retained,headlines,selected),
     visited,searched:[...new Set([...prior,...searched].map(t=>t.toLowerCase()))].slice(-2000),latest:searched};
-  return { links: [...item.links], simulated: [], results, discovery, pages, requestErrors:[...new Set(requestErrors)], searches:searched.length };
+  return { links: [...item.links], simulated: [], results, discovery, pages, pruned, requestErrors:[...new Set(requestErrors)], searches };
 }
 
 function presetMetrics() {
@@ -2485,6 +2756,9 @@ function showBreakdown(node) {
   if (node.type==='Shared term') info.append(element('p','The rating comes from matching sources. The shared term connects them.'));
   if (!node.factor) info.append(element('p','Words '+(node.qualitative==null?'—':signed(node.qualitative))+' · Stats '+(node.quantitative==null?'—':signed(node.quantitative))+' · '+ranked.length+' scored '+(ranked.length===1?'signal':'signals')));
   info.append(evidenceLink(largest),freshnessBadge(largest),corroborationBadge(largest));
+  const support=largest.corroboration||corroboration(largest);
+  if (largest.relationship) info.append(element('p',largest.relationship.label+' · Relationship weight '+largest.relationship.weight.toFixed(2)+'×'));
+  if (support.conflicts || support.syndicated) info.append(element('p',support.conflicts+' opposing reports · '+support.syndicated+' likely reprints · No confirmation boost for these reports.'));
   const coverage = s => {
     if (!s.alsoReported?.length) return;
     const group=element('details','');
@@ -2492,7 +2766,7 @@ function showBreakdown(node) {
     group.append(element('summary','Also reported by '+count+(count===1?' source':' sources')));
     if (s.sourceDate) group.append(element('p','Primary report · '+new Date(s.sourceDate).toUTCString()+' · Freshness uses the latest report.'));
     for (const report of s.alsoReported) {
-      group.append(evidenceLink({...report,title:(reportDomain(report)||report.outlet)+' · '+report.title}),freshnessBadge(report));
+      group.append(evidenceLink({...report,title:(conflicting(s,report)?'Opposing signal · ':'')+(reportDomain(report)||report.outlet)+' · '+report.title}),freshnessBadge(report));
     }
     return group;
   };
@@ -2587,7 +2861,7 @@ function structuredReading(data, names) {
   const actual = numeric(row.actual ?? row.current ?? row.value ?? nested);
   const base = numeric(row.expected ?? row.forecast ?? row.consensus ?? row.previous ?? row.prior);
   const delta = numeric(row.delta ?? row.change);
-  if (actual!=null && base!=null) return {actual,base};
+  if (actual!=null && base!=null) return {actual,base,comparison:row.expected!=null || row.forecast!=null || row.consensus!=null?'consensus':'previous'};
   if (delta!=null) return {actual:delta};
   if (actual!=null) return {actual};
 }
@@ -2607,6 +2881,24 @@ function textReading(text,names) {
   }
 }
 
+function surpriseReading(record,name) {
+  const earnings=name==='earnings surprise';
+  if (!earnings && name!=='revenue growth') return;
+  const names=earnings?['eps','earnings per share']:['revenue','sales'];
+  const structured=structuredReading(record.data,names) ?? structuredReading(record.data?.metrics,names);
+  if (structured?.base!=null) return structured;
+  const measure=earnings?'(?:eps|earnings per share)':'(?:revenue|sales)';
+  const value='(?:[$€£]\\s*)?([+-]?\\d+(?:\\.\\d+)?)\\s*(billion|million|trillion|bn|mn|[mbt])?\\b';
+  const pattern=new RegExp('\\b'+measure+'\\s*(?:was|of|at|came in at|:)?\\s*'+value+
+    '\\s*,?\\s*(vs\\.?|versus|against|compared (?:with|to)|from)\\s+(?:(?:analysts?\\W* )?(consensus|expected|forecast|estimates?|prior|previous)(?: of)?\\s*)?'+value+
+    '(?:\\s+(expected|forecast|consensus|estimated|last year|previously))?','i');
+  const m=record.text.replace(/(\d),(?=\d{3})/g,'$1').match(pattern);
+  if (!m || Boolean(m[2])!==Boolean(m[6])) return;
+  const scale=unit=>({m:1e6,mn:1e6,million:1e6,b:1e9,bn:1e9,billion:1e9,t:1e12,trillion:1e12})[unit?.toLowerCase()]||1;
+  const comparison=/expected|forecast|estimate|consensus/i.test(m[4]||m[7])?'consensus':
+    /prior|previous|last year|from/i.test(m[4]||m[7]||m[3])?'previous':'comparison';
+  return {actual:+m[1]*scale(m[2]),base:+m[5]*scale(m[6]),comparison};
+}
 function matchMetrics(record,metrics) {
   const results=[];
   const text=record.text.toLowerCase().replace(/(\d),(?=\d{3})/g,'$1').replace(/(\d)%\s+(?=[a-z]+ growth)/g,'$1 percent ')
@@ -2616,14 +2908,16 @@ function matchMetrics(record,metrics) {
     const name=metricName(metric.term);
     if (!name) continue;
     const names=[name,...({'inflation cpi':['inflation','cpi'],'pmi index':['pmi'],'debt ebitda':['debt to ebitda']}[name] || [])];
-    const reading=structuredReading(record.data,names) ?? structuredReading(record.data?.metrics,names) ?? textReading(text,names);
+    const reading=structuredReading(record.data,names) ?? structuredReading(record.data?.metrics,names) ?? surpriseReading(record,name) ?? textReading(text,names);
     if (!reading) continue;
     const {actual,base}=reading;
     const points=base == null ? actual-(name==='pmi index'?50:0) :
       name==='operating margin change'||base===0 ? actual-base : 100*(actual-base)/Math.abs(base);
 
     const fmt=n=>n.toLocaleString('en-US',{maximumFractionDigits:3});
-    const label=(base==null?'':fmt(base)+' → ')+fmt(actual);
+    const label=reading.comparison ? fmt(actual)+' vs '+reading.comparison+' '+fmt(base)+
+      (base!==0?' ('+signed(points)+(name==='operating margin change'?' pp':'%')+')':'') :
+      (base==null?'':fmt(base)+' → ')+fmt(actual);
     const normalized=Math.max(-1, Math.min(1,points/10));
     const value=normalized*metric.weight;
     results.push({term:metric.term+' '+label+' · '+fmt(normalized)+' × '+metric.weight,value:Number(value.toFixed(6))});
@@ -2684,8 +2978,15 @@ function headlineHits(title, words) {
         && !/\bnot (?:only|just)\b/.test(before);
       const reversed = match.weight > 0 && (/\b(?:ends?|ending|ended|terminates?|loses?|delays?|scraps?|cancels?|halts?)(?: \w+){0,2}$/.test(before)
         || /^(?:ends|terminated|cancelled|canceled|delayed|halted)\b/.test(after));
-      hits.push(negated || reversed
-        ? {term:match.term + (negated ? ' · negated' : ' · reversed') + ' from ' + match.weight,weight:-match.weight}
+      const movement=/^(?:fall|rise|declin|drop|jump|surge|plung|slip|increas|decreas|cut|grow)/.test(match.tokens[0].word);
+      const burden=movement && (/\b(?:costs?|debt|expenses?|losses|defaults?|charges?|inflation|unemployment)(?: \w+)?$/.test(before) ||
+        /^(?:in |its )?(?:costs?|debt|expenses?|losses|defaults?|charges?)\b/.test(after));
+      const relief=match.weight<0 && !movement && (/^(?:(?:are|is|were|was|has|been|now|finally) ){0,2}(?:lifted|resolved|eased|removed|ended|averted|withdrawn|dismissed)\b/.test(after) ||
+        /\b(?:lifts?|removes?|resolves?|ends?|avoids?|eases?)(?: \w+)?$/.test(before));
+      const flip=(negated!==Boolean(reversed))!==Boolean(burden||relief);
+      const context=burden?'cost or risk movement':relief?'restriction or risk lifted':negated?'negated':'reversed';
+      hits.push(flip
+        ? {term:match.term+' · '+context+' from '+match.weight,weight:-match.weight}
         : {term:match.term,weight:match.weight});
       hits.at(-1).kind=match.kind;
       for (const p of match.positions) used.add(p);
@@ -2700,11 +3001,17 @@ function parseSource(text) {
   if (xml.querySelector('parsererror')) throw Error('Invalid RSS');
   return Array.from(xml.querySelectorAll('item,entry'), row => {
     const get = tag => row.querySelector(tag)?.textContent.trim();
-    const publisher = get('source');
+    const publisher = get('source') || row.getElementsByTagNameNS('*','Source')[0]?.textContent.trim();
+    let link=row.querySelector('link')?.getAttribute('href') || get('link');
+    const redirect=sourceUrl(link);
+    if (redirect && /^(www\.)?bing\.com$/.test(redirect.hostname) && redirect.pathname==='/news/apiclick.aspx') {
+      const destination=redirect.searchParams.get('url');
+      if (sourceUrl(destination)) link=destination;
+    }
     let title = get('title') || '';
     if (publisher && title.endsWith(' - ' + publisher)) title = title.slice(0,-publisher.length-3);
     return {text:title, ...signalDate(get('pubDate'),get('published'),get('updated')),
-      data:{title,publisherUrl:row.querySelector('source')?.getAttribute('url'),snippet:get('description') || get('summary'),publisher:publisher || get('author'),link:row.querySelector('link')?.getAttribute('href') || get('link')}};
+      data:{title,publisherUrl:row.querySelector('source')?.getAttribute('url'),snippet:get('description') || get('summary'),publisher:publisher || get('author'),link}};
   });
 }
 
@@ -2728,8 +3035,13 @@ async function runTool(tool, item, query='', signal, entities=[], readLead) {
         continue;
       }
       const params=new URLSearchParams({ticker:item.ticker||'',name:item.name});
+      if (news) params.set('provider',newsProvider(url));
       const endpoint = API_BASE + '/feeds/'+(sec?'sec':'news')+'?'+params;
-      if(news) check.link=newsFeed+'?q='+encodeURIComponent(item.name);
+      if(news) {
+        const destination=new URL(url);
+        destination.searchParams.set(newsProvider(url)==='gdelt'?'query':'q','"'+item.name+'"');
+        check.link=destination.href;
+      }
       const response = await fetch(endpoint+(news && typeof query==='string' && query ? '&term='+encodeURIComponent(query) : ''), {credentials:'omit', referrerPolicy:'no-referrer',signal:AbortSignal.any([requestTimeout(20000),...(signal?[signal]:[])])});
       if (!response.ok) {
         check.blocked=[401,403,429,504].includes(response.status);
